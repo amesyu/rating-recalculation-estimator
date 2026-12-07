@@ -6,32 +6,36 @@
   <title>AtCoder レート再計算シミュレーター (ABC430〜)</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Lato:wght@400;700;900&display=swap');
+    .atcoder-font { font-family: 'Lato', sans-serif; }
+  </style>
 </head>
 <body class="bg-slate-50 text-slate-800 min-h-screen">
-  <div class="max-w-3xl mx-auto px-4 py-10">
-    <!-- ヘッダー -->
-    <header class="text-center mb-8">
-      <h1 class="text-2xl sm:text-3xl font-bold text-slate-900">
+  <div class="max-w-3xl mx-auto px-4 py-8">
+    <!-- タイトル -->
+    <header class="text-center mb-6">
+      <h1 class="text-2xl font-bold text-slate-900">
         AtCoder レート再計算シミュレーター
       </h1>
-      <p class="text-sm text-slate-500 mt-2">
+      <p class="text-xs text-slate-500 mt-1">
         ABC430以降の退会・BANユーザー除外によるレート変動を推測します（非公式ツール）
       </p>
     </header>
 
-    <!-- 検索ボックス -->
-    <div class="bg-white p-6 rounded-xl shadow-sm border border-slate-200 mb-6">
-      <form id="searchForm" class="flex flex-col sm:flex-row gap-3">
+    <!-- 検索フォーム -->
+    <div class="bg-white p-4 rounded-xl shadow-sm border border-slate-200 mb-6">
+      <form id="searchForm" class="flex flex-col sm:flex-row gap-2">
         <input
           type="text"
           id="userIdInput"
-          placeholder="AtCoder ユーザーIDを入力 (例: tourist)"
+          placeholder="AtCoder ユーザーIDを入力 (例: frostflower)"
           required
-          class="flex-1 px-4 py-2.5 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+          class="flex-1 px-4 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-cyan-500"
         />
         <button
           type="submit"
-          class="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg transition"
+          class="px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white text-sm font-semibold rounded-lg transition"
         >
           再計算結果を見る
         </button>
@@ -43,42 +47,71 @@
     <div id="errorBox" class="hidden bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg mb-6 text-sm"></div>
 
     <!-- 結果表示エリア -->
-    <div id="resultArea" class="hidden space-y-6">
-      <!-- サマリーカード -->
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200 text-center">
-          <div class="text-xs text-slate-500 font-medium">現在のレート</div>
-          <div id="oldRating" class="text-3xl font-bold mt-1">-</div>
+    <div id="resultArea" class="hidden space-y-5">
+      <!-- 比較サマリーバー -->
+      <div class="flex flex-wrap items-center justify-between bg-white px-5 py-3 rounded-xl border border-slate-200 text-sm">
+        <div>
+          <span class="text-slate-500">現在レート:</span>
+          <span id="oldRating" class="font-bold text-lg ml-1 atcoder-font">-</span>
         </div>
-        <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200 text-center">
-          <div class="text-xs text-slate-500 font-medium">再計算後の推測レート</div>
-          <div id="newRating" class="text-3xl font-bold mt-1">-</div>
+        <div class="text-slate-400">▶</div>
+        <div>
+          <span class="text-slate-500">再計算後（推測）:</span>
+          <span id="newRating" class="font-bold text-lg ml-1 atcoder-font">-</span>
+          <span id="diffRating" class="font-bold ml-1.5 text-sm">-</span>
         </div>
-        <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200 text-center">
-          <div class="text-xs text-slate-500 font-medium">差分 (変動)</div>
-          <div id="diffRating" class="text-3xl font-bold mt-1">-</div>
+        <div class="flex items-center gap-2 text-xs">
+          <label class="inline-flex items-center cursor-pointer">
+            <input type="checkbox" id="togglePerfLine" checked class="mr-1 rounded">
+            点線に新Perfを表示（OFFで旧レート比較）
+          </label>
         </div>
       </div>
 
-      <!-- 推移グラフ -->
-      <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200">
-        <h2 class="text-sm font-bold text-slate-700 mb-3">ABC430以降のレート推移比較</h2>
-        <canvas id="ratingChart" height="120"></canvas>
+      <!-- 本家AtCoder風ヘッダーカード -->
+      <div id="contestCard" class="bg-white rounded-lg border-2 px-5 py-3.5 shadow-sm flex flex-wrap items-center gap-5 transition-colors">
+        <!-- 左：巨大レート数字 -->
+        <div id="cardRating" class="text-5xl font-black tracking-tight atcoder-font leading-none">
+          -
+        </div>
+        <!-- 中：順位＆差分 -->
+        <div class="text-center min-w-[64px]">
+          <div id="cardRank" class="text-lg font-bold text-slate-800 leading-tight">-</div>
+          <div id="cardDiff" class="text-xs font-bold text-slate-400 mt-0.5">-</div>
+        </div>
+        <!-- 右：コンテスト名＆Performance -->
+        <div class="flex-1 min-w-[200px]">
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+            <span id="cardSubInfo" class="text-slate-600 font-medium">最新結果</span>
+            <span class="font-bold">
+              <span class="text-blue-600">Performance: </span>
+              <span id="cardPerf" class="atcoder-font">-</span>
+            </span>
+          </div>
+          <div id="cardContestName" class="text-xl font-bold text-slate-900 mt-0.5">
+            -
+          </div>
+        </div>
+      </div>
+
+      <!-- 本家AtCoder風レートグラフ -->
+      <div class="bg-white p-3 rounded-lg border border-slate-300 shadow-sm">
+        <canvas id="ratingChart" height="175"></canvas>
       </div>
 
       <!-- コンテスト別詳細テーブル -->
       <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
-        <div class="px-5 py-3 border-b border-slate-200 bg-slate-50">
-          <h2 class="text-sm font-bold text-slate-700">コンテスト別 内訳</h2>
+        <div class="px-5 py-2.5 border-b border-slate-200 bg-slate-50 flex justify-between items-center">
+          <h2 class="text-xs font-bold text-slate-600">コンテスト別 内訳（行クリックで上のカードに反映）</h2>
         </div>
         <div class="overflow-x-auto">
           <table class="w-full text-sm text-left">
-            <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+            <thead class="bg-slate-50 text-slate-500 border-b border-slate-200 text-xs">
               <tr>
-                <th class="px-4 py-2.5">コンテスト</th>
-                <th class="px-4 py-2.5 text-right">旧順位 → 新順位</th>
-                <th class="px-4 py-2.5 text-right">旧Perf → 新Perf</th>
-                <th class="px-4 py-2.5 text-right">旧レート → 新レート</th>
+                <th class="px-4 py-2">コンテスト</th>
+                <th class="px-4 py-2 text-right">旧順位 → 新順位</th>
+                <th class="px-4 py-2 text-right">旧Perf → 新Perf</th>
+                <th class="px-4 py-2 text-right">旧レート → 新レート</th>
               </tr>
             </thead>
             <tbody id="historyTableBody" class="divide-y divide-slate-100"></tbody>
@@ -90,9 +123,10 @@
 
   <script>
     let recalcData = null;
+    let currentUser = null;
     let chartInstance = null;
 
-    // AtCoderの色判定
+    // AtCoder公式カラー
     function getRatingColor(rating) {
       if (rating >= 2800) return '#FF0000'; // 赤
       if (rating >= 2400) return '#FF8000'; // 橙
@@ -104,7 +138,130 @@
       return '#808080';                     // 灰
     }
 
-    // 初期データのロード
+    // 順位の序数表記 (1st, 2nd, 3rd, 679th...)
+    function formatOrdinal(n) {
+      if (typeof n !== 'number' || !Number.isInteger(n)) return `${n}位`;
+      const s = ['th', 'st', 'nd', 'rd'];
+      const v = n % 100;
+      return n + (s[(v - 20) % 10] || s[v] || s[0]);
+    }
+
+    // 本家AtCoder風 背景バンド・外枠・Highest吹き出しプラグイン
+    const atcoderStylePlugin = {
+      id: 'atcoderStyle',
+      beforeDraw: (chart) => {
+        const { ctx, chartArea: { left, right, top, bottom }, scales: { y } } = chart;
+        if (!y) return;
+
+        const bands = [
+          { min: 0,    max: 400,  color: '#D9D9D9' }, // 灰
+          { min: 400,  max: 800,  color: '#D9C5B2' }, // 茶
+          { min: 800,  max: 1200, color: '#B2D9B2' }, // 緑
+          { min: 1200, max: 1600, color: '#B2ECEC' }, // 水
+          { min: 1600, max: 2000, color: '#B2B2FF' }, // 青
+          { min: 2000, max: 2400, color: '#ECECB2' }, // 黄
+          { min: 2400, max: 2800, color: '#FFD9B2' }, // 橙
+          { min: 2800, max: 5000, color: '#FFB2B2' }  // 赤
+        ];
+
+        ctx.save();
+        bands.forEach(band => {
+          const yTop = Math.max(top, Math.min(bottom, y.getPixelForValue(band.max)));
+          const yBottom = Math.max(top, Math.min(bottom, y.getPixelForValue(band.min)));
+          if (yBottom > yTop) {
+            ctx.fillStyle = band.color;
+            ctx.fillRect(left, yTop, right - left, yBottom - yTop);
+          }
+        });
+        ctx.restore();
+      },
+      afterDatasetsDraw: (chart) => {
+        const { ctx, chartArea: { left, right, top, bottom } } = chart;
+        ctx.save();
+        // グラフの外枠（本家風の黒細線）
+        ctx.strokeStyle = '#666666';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(left, top, right - left, bottom - top);
+
+        // Highest吹き出しの描画
+        const meta = chart.getDatasetMeta(0);
+        const data = chart.data.datasets[0].data;
+        if (meta && meta.data.length > 0) {
+          let maxVal = -Infinity;
+          let maxIdx = 0;
+          data.forEach((v, i) => {
+            if (v >= maxVal) { maxVal = v; maxIdx = i; }
+          });
+          const pt = meta.data[maxIdx];
+          if (pt) {
+            const text = `Highest: ${maxVal}`;
+            ctx.font = 'bold 12px Lato, sans-serif';
+            const textW = ctx.measureText(text).width;
+            const boxW = textW + 14;
+            const boxH = 22;
+            // 点の左上に配置（左端に近い場合は右上に配置）
+            let boxX = pt.x - boxW - 14;
+            if (boxX < left + 6) boxX = pt.x + 14;
+            let boxY = pt.y - boxH - 8;
+            if (boxY < top + 6) boxY = pt.y + 8;
+
+            // 引き出し線（白線）
+            ctx.beginPath();
+            ctx.moveTo(pt.x, pt.y);
+            ctx.lineTo(boxX < pt.x ? boxX + boxW : boxX, boxY + boxH / 2);
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+
+            // 吹き出しボックス
+            ctx.fillStyle = '#ffffff';
+            ctx.strokeStyle = '#666666';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(boxX, boxY, boxW, boxH, 3);
+            ctx.fill();
+            ctx.stroke();
+
+            // テキスト
+            ctx.fillStyle = '#222222';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(text, boxX + 7, boxY + boxH / 2);
+          }
+        }
+        ctx.restore();
+      }
+    };
+
+    // 上部ヘッダーカードの更新
+    function updateContestCard(index) {
+      if (!currentUser || !currentUser.history[index]) return;
+      const h = currentUser.history[index];
+      const prevRate = index > 0 ? currentUser.history[index - 1].new_rate : (h.old_rate - (h.new_rate - h.old_rate));
+      const stepDiff = index > 0 ? (h.new_rate - currentUser.history[index - 1].new_rate) : (h.new_rate - h.old_rate);
+
+      const rateColor = getRatingColor(h.new_rate);
+      const perfColor = getRatingColor(h.new_perf);
+
+      const card = document.getElementById('contestCard');
+      card.style.borderColor = rateColor;
+
+      const cardRating = document.getElementById('cardRating');
+      cardRating.textContent = h.new_rate;
+      cardRating.style.color = rateColor;
+
+      document.getElementById('cardRank').textContent = formatOrdinal(h.new_rank);
+      const diffText = stepDiff >= 0 ? `+${stepDiff}` : `${stepDiff}`;
+      document.getElementById('cardDiff').textContent = `${diffText} (旧${h.old_rate}→新${h.new_rate})`;
+
+      document.getElementById('cardSubInfo').textContent = `旧順位: ${formatOrdinal(h.old_rank)} → 新順位: ${formatOrdinal(h.new_rank)}`;
+      const cardPerf = document.getElementById('cardPerf');
+      cardPerf.textContent = `${h.new_perf} (旧: ${h.old_perf})`;
+      cardPerf.style.color = perfColor;
+
+      document.getElementById('cardContestName').textContent = h.contest;
+    }
+
+    // 初期データ読み込み
     async function loadData() {
       const statusMsg = document.getElementById('statusMsg');
       try {
@@ -113,17 +270,17 @@
         recalcData = await res.json();
         statusMsg.textContent = `データ読み込み完了（対象ユーザー数: ${Object.keys(recalcData.users).length.toLocaleString()}人 / 最終更新: ${recalcData.updated_at}）`;
       } catch (e) {
-        statusMsg.textContent = '※ recalc_data.json が未配置のため、デモ用ダミーデータで動作します。';
-        // 動作確認用のダミーデータ
+        statusMsg.textContent = '※ recalc_data.json 読み込み待機中（デモデータ表示中）';
         recalcData = {
           updated_at: 'デモデータ',
           users: {
-            'chokudai': {
-              old_rating: 2850,
-              new_rating: 2854,
+            'frostflower': {
+              old_rating: 1467,
+              new_rating: 1493,
               history: [
-                { contest: 'ABC430', old_rank: 15, new_rank: 14, old_perf: 2810, new_perf: 2825, old_rate: 2845, new_rate: 2847 },
-                { contest: 'ABC435', old_rank: 10, new_rank: 9,  old_perf: 2900, new_perf: 2918, old_rate: 2850, new_rate: 2854 }
+                { contest: 'ABC480', old_rank: 950, new_rank: 910, old_perf: 1480, new_perf: 1510, old_rate: 1440, new_rate: 1455 },
+                { contest: 'ABC483', old_rank: 820, new_rank: 790, old_perf: 1560, new_perf: 1595, old_rate: 1452, new_rate: 1467 },
+                { contest: 'ABC486', old_rank: 710, new_rank: 679, old_perf: 1670, new_perf: 1707, old_rate: 1467, new_rate: 1493 }
               ]
             }
           }
@@ -131,7 +288,6 @@
       }
     }
 
-    // 検索実行
     document.getElementById('searchForm').addEventListener('submit', (e) => {
       e.preventDefault();
       const rawId = document.getElementById('userIdInput').value.trim();
@@ -143,7 +299,6 @@
 
       if (!recalcData || !recalcData.users) return;
 
-      // 大文字小文字を無視して検索
       const matchedKey = Object.keys(recalcData.users).find(
         key => key.toLowerCase() === rawId.toLowerCase()
       );
@@ -154,11 +309,16 @@
         return;
       }
 
-      renderResult(matchedKey, recalcData.users[matchedKey]);
+      currentUser = recalcData.users[matchedKey];
+      renderResult();
     });
 
-    // 結果の描画
-    function renderResult(userId, user) {
+    document.getElementById('togglePerfLine').addEventListener('change', () => {
+      if (currentUser) renderChart();
+    });
+
+    function renderResult() {
+      const user = currentUser;
       const oldEl = document.getElementById('oldRating');
       const newEl = document.getElementById('newRating');
       const diffEl = document.getElementById('diffRating');
@@ -170,62 +330,130 @@
       newEl.style.color = getRatingColor(user.new_rating);
 
       const diff = user.new_rating - user.old_rating;
-      diffEl.textContent = diff > 0 ? `+${diff}` : `${diff}`;
-      diffEl.className = `text-3xl font-bold mt-1 ${
+      diffEl.textContent = diff > 0 ? `(+${diff})` : `(${diff})`;
+      diffEl.className = `font-bold ml-1.5 text-sm ${
         diff > 0 ? 'text-emerald-600' : diff < 0 ? 'text-rose-600' : 'text-slate-600'
       }`;
+
+      // 最新回でヘッダーカード初期化
+      updateContestCard(user.history.length - 1);
 
       // テーブル更新
       const tbody = document.getElementById('historyTableBody');
       tbody.innerHTML = '';
-      user.history.forEach(h => {
+      user.history.forEach((h, idx) => {
         const tr = document.createElement('tr');
+        tr.className = 'hover:bg-slate-50 cursor-pointer transition';
+        tr.onclick = () => updateContestCard(idx);
         const rateDiff = h.new_rate - h.old_rate;
         const badge = rateDiff !== 0
           ? `<span class="ml-1 text-xs font-semibold ${rateDiff > 0 ? 'text-emerald-600' : 'text-rose-600'}">(${rateDiff > 0 ? '+' : ''}${rateDiff})</span>`
           : '';
         tr.innerHTML = `
-          <td class="px-4 py-2.5 font-medium">${h.contest}</td>
-          <td class="px-4 py-2.5 text-right">${h.old_rank}位 → <b>${h.new_rank}位</b></td>
-          <td class="px-4 py-2.5 text-right">${h.old_perf} → <b>${h.new_perf}</b></td>
-          <td class="px-4 py-2.5 text-right">${h.old_rate} → <b>${h.new_rate}</b>${badge}</td>
+          <td class="px-4 py-2 font-medium">${h.contest}</td>
+          <td class="px-4 py-2 text-right">${h.old_rank}位 → <b>${h.new_rank}位</b></td>
+          <td class="px-4 py-2 text-right">${h.old_perf} → <b>${h.new_perf}</b></td>
+          <td class="px-4 py-2 text-right">
+            <span style="color:${getRatingColor(h.old_rate)};font-weight:bold">${h.old_rate}</span> →
+            <span style="color:${getRatingColor(h.new_rate)};font-weight:bold">${h.new_rate}</span>${badge}
+          </td>
         `;
         tbody.appendChild(tr);
       });
 
-      // グラフ描画
+      renderChart();
+      document.getElementById('resultArea').classList.remove('hidden');
+    }
+
+    function renderChart() {
+      const user = currentUser;
+      const showPerf = document.getElementById('togglePerfLine').checked;
+
+      const subData = showPerf
+        ? user.history.map(h => h.new_perf)
+        : user.history.map(h => h.old_rate);
+
+      const allVals = [...user.history.map(h => h.new_rate), ...subData];
+      const minVal = Math.max(0, Math.floor((Math.min(...allVals) - 100) / 400) * 400);
+      const maxVal = Math.ceil((Math.max(...allVals) + 150) / 400) * 400;
+
       const ctx = document.getElementById('ratingChart').getContext('2d');
       if (chartInstance) chartInstance.destroy();
+
       chartInstance = new Chart(ctx, {
         type: 'line',
+        plugins: [atcoderStylePlugin],
         data: {
           labels: user.history.map(h => h.contest),
           datasets: [
             {
-              label: '再計算後（推測）',
+              label: '再計算後レート',
               data: user.history.map(h => h.new_rate),
-              borderColor: '#2563eb',
-              backgroundColor: 'rgba(37, 99, 235, 0.1)',
-              borderWidth: 2.5,
-              tension: 0.2
+              borderColor: '#A0A0A0',
+              borderWidth: 2,
+              pointRadius: 5,
+              pointHoverRadius: 7,
+              pointBorderWidth: 1.5,
+              pointBorderColor: '#ffffff',
+              pointBackgroundColor: user.history.map(h => getRatingColor(h.new_rate)),
+              tension: 0,
+              order: 1
             },
             {
-              label: '現在のレート',
-              data: user.history.map(h => h.old_rate),
-              borderColor: '#94a3b8',
-              borderDash: [5, 5],
-              borderWidth: 2,
-              tension: 0.2
+              label: showPerf ? '再計算後Performance' : '現在のレート',
+              data: subData,
+              borderColor: 'rgba(100, 100, 100, 0.45)',
+              borderDash: [4, 4],
+              borderWidth: 1.2,
+              pointRadius: 2.5,
+              pointBorderWidth: 0,
+              pointBackgroundColor: subData.map(v => getRatingColor(v)),
+              tension: 0,
+              order: 2
             }
           ]
         },
         options: {
           responsive: true,
-          plugins: { legend: { position: 'top' } }
+          onHover: (event, elements) => {
+            if (elements && elements.length > 0) {
+              updateContestCard(elements[0].index);
+            }
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              mode: 'index',
+              intersect: false
+            }
+          },
+          scales: {
+            y: {
+              min: minVal,
+              max: maxVal,
+              ticks: {
+                stepSize: 400,
+                color: '#333333',
+                font: { family: 'Lato', size: 11 }
+              },
+              grid: {
+                color: 'rgba(255, 255, 255, 0.75)',
+                lineWidth: 1
+              }
+            },
+            x: {
+              ticks: {
+                color: '#333333',
+                font: { family: 'Lato', size: 11 }
+              },
+              grid: {
+                color: 'rgba(255, 255, 255, 0.75)',
+                lineWidth: 1
+              }
+            }
+          }
         }
       });
-
-      document.getElementById('resultArea').classList.remove('hidden');
     }
 
     loadData();
