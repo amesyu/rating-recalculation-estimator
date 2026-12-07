@@ -3,13 +3,13 @@
 #include <string>
 #include <cmath>
 #include <algorithm>
-#include <iomanip>
 
 using namespace std;
 
 const double LN6_400 = log(6.0) / 400.0;
 
 double f_correction(int n) {
+    if (n <= 0) return 1200.0;
     double num = (0.81 * (1.0 - pow(0.81, n))) / 0.19;
     double den = (0.9 * (1.0 - pow(0.9, n))) / 0.10;
     double f_n = sqrt(num) / den;
@@ -17,37 +17,10 @@ double f_correction(int n) {
     return (f_n - f_inf) / (sqrt(0.81) / 0.9 - f_inf) * 1200.0;
 }
 
-int calc_rating(const vector<double>& perfs) {
-    int n = perfs.size();
-    if (n == 0) return 0;
-    double num = 0.0, den = 0.0, w = 0.9;
-    for (int i = n - 1; i >= 0; --i) {
-        num += pow(2.0, perfs[i] / 800.0) * w;
-        den += w;
-        w *= 0.9;
-    }
-    double raw = 800.0 * log2(num / den) - f_correction(n);
-    if (raw < 400.0) {
-        raw = 400.0 * exp((raw - 400.0) / 400.0);
-    }
-    return (int)round(raw);
-}
-
-double calc_aperf(const vector<double>& perfs, double def_a) {
-    if (perfs.empty()) return def_a;
-    double num = 0.0, den = 0.0, w = 0.9;
-    for (int i = (int)perfs.size() - 1; i >= 0; --i) {
-        num += perfs[i] * w;
-        den += w;
-        w *= 0.9;
-    }
-    return num / den;
-}
-
 pair<int, double> calc_perf(const vector<double>& inv_a, double target_rank, int cap) {
     double low = -2000.0, high = 6000.0;
     int n = inv_a.size();
-    for (int iter = 0; iter < 42; ++iter) {
+    for (int iter = 0; iter < 45; ++iter) {
         double mid = (low + high) * 0.5;
         double exp_mid = exp(mid * LN6_400);
         double expected = 0.5;
@@ -59,6 +32,15 @@ pair<int, double> calc_perf(const vector<double>& inv_a, double target_rank, int
     }
     return {min((int)round(low), cap), low};
 }
+
+struct UserState {
+    string name;
+    int count = 0;          // ABC430以前からの通算Rated参加回数
+    double rate_num = 0.0;  // sum(2^(P_i/800) * 0.9^i)
+    double rate_den = 0.0;  // sum(0.9^i)
+    double aperf_num = 0.0; // sum(P_i * 0.9^i)
+    int latest_old_rate = 0;
+};
 
 struct Entry {
     int uid_idx;
@@ -84,15 +66,11 @@ int main() {
     int num_users, num_contests;
     if (!(cin >> num_users >> num_contests)) return 0;
 
-    vector<string> user_names(num_users);
-    vector<vector<double>> user_perfs(num_users);
-    vector<int> user_latest_old_rate(num_users, 0);
+    vector<UserState> users(num_users);
     vector<vector<HistoryItem>> user_history(num_users);
 
     for (int i = 0; i < num_users; ++i) {
-        int init_old_r;
-        cin >> user_names[i] >> init_old_r;
-        if (init_old_r > 0) user_perfs[i].push_back((double)init_old_r);
+        cin >> users[i].name >> users[i].count >> users[i].rate_num >> users[i].rate_den >> users[i].aperf_num;
     }
 
     vector<string> contest_names(num_contests);
@@ -108,7 +86,8 @@ int main() {
 
         vector<double> inv_a(m);
         for (int i = 0; i < m; ++i) {
-            double a = calc_aperf(user_perfs[entries[i].uid_idx], def_aperf);
+            const auto& u = users[entries[i].uid_idx];
+            double a = (u.count == 0) ? def_aperf : (u.aperf_num / u.rate_den);
             inv_a[i] = exp(-a * LN6_400);
         }
 
@@ -122,11 +101,23 @@ int main() {
             auto [disp_perf, true_perf] = calc_perf(inv_a, new_rank, cap);
 
             for (int k = idx; k <= end; ++k) {
-                int u = entries[k].uid_idx;
-                user_perfs[u].push_back(true_perf);
-                int new_rate = calc_rating(user_perfs[u]);
-                user_latest_old_rate[u] = entries[k].old_rate;
-                user_history[u].push_back({
+                int uidx = entries[k].uid_idx;
+                auto& u = users[uidx];
+
+                // 漸化式で減衰和をO(1)更新
+                u.count += 1;
+                u.rate_num = 0.9 * (u.rate_num + pow(2.0, true_perf / 800.0));
+                u.rate_den = 0.9 * (u.rate_den + 1.0);
+                u.aperf_num = 0.9 * (u.aperf_num + true_perf);
+
+                double raw_rate = 800.0 * log2(u.rate_num / u.rate_den) - f_correction(u.count);
+                if (raw_rate < 400.0) {
+                    raw_rate = 400.0 * exp((raw_rate - 400.0) / 400.0);
+                }
+                int new_rate = (int)round(raw_rate);
+
+                u.latest_old_rate = entries[k].old_rate;
+                user_history[uidx].push_back({
                     c, entries[k].old_rank, new_rank,
                     entries[k].old_perf, disp_perf,
                     entries[k].old_rate, new_rate
@@ -136,15 +127,14 @@ int main() {
         }
     }
 
-    // JSON出力
     cout << "{\"users\":{";
     bool first_u = true;
     for (int u = 0; u < num_users; ++u) {
         if (user_history[u].empty()) continue;
         if (!first_u) cout << ",";
         first_u = false;
-        cout << "\"" << user_names[u] << "\":{"
-             << "\"old_rating\":" << user_latest_old_rate[u] << ","
+        cout << "\"" << users[u].name << "\":{"
+             << "\"old_rating\":" << users[u].latest_old_rate << ","
              << "\"new_rating\":" << user_history[u].back().new_rate << ","
              << "\"history\":[";
         for (size_t j = 0; j < user_history[u].size(); ++j) {
