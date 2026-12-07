@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AtCoder レート再計算シミュレーター (ABC430〜)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen">
+  <div class="max-w-3xl mx-auto px-4 py-10">
+    <!-- ヘッダー -->
+    <header class="text-center mb-8">
+      <h1 class="text-2xl sm:text-3xl font-bold text-slate-900">
+        AtCoder レート再計算シミュレーター
+      </h1>
+      <p class="text-sm text-slate-500 mt-2">
+        ABC430以降の退会・BANユーザー除外によるレート変動を推測します（非公式ツール）
+      </p>
+    </header>
+
+    <!-- 検索ボックス -->
+    <div class="bg-white p-6 rounded-xl shadow-sm border border-slate-200 mb-6">
+      <form id="searchForm" class="flex flex-col sm:flex-row gap-3">
+        <input
+          type="text"
+          id="userIdInput"
+          placeholder="AtCoder ユーザーIDを入力 (例: tourist)"
+          required
+          class="flex-1 px-4 py-2.5 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+        />
+        <button
+          type="submit"
+          class="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-lg transition"
+        >
+          再計算結果を見る
+        </button>
+      </form>
+      <p id="statusMsg" class="text-xs text-slate-400 mt-2">データを読み込み中...</p>
+    </div>
+
+    <!-- エラー表示 -->
+    <div id="errorBox" class="hidden bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg mb-6 text-sm"></div>
+
+    <!-- 結果表示エリア -->
+    <div id="resultArea" class="hidden space-y-6">
+      <!-- サマリーカード -->
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200 text-center">
+          <div class="text-xs text-slate-500 font-medium">現在のレート</div>
+          <div id="oldRating" class="text-3xl font-bold mt-1">-</div>
+        </div>
+        <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200 text-center">
+          <div class="text-xs text-slate-500 font-medium">再計算後の推測レート</div>
+          <div id="newRating" class="text-3xl font-bold mt-1">-</div>
+        </div>
+        <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200 text-center">
+          <div class="text-xs text-slate-500 font-medium">差分 (変動)</div>
+          <div id="diffRating" class="text-3xl font-bold mt-1">-</div>
+        </div>
+      </div>
+
+      <!-- 推移グラフ -->
+      <div class="bg-white p-5 rounded-xl shadow-sm border border-slate-200">
+        <h2 class="text-sm font-bold text-slate-700 mb-3">ABC430以降のレート推移比較</h2>
+        <canvas id="ratingChart" height="120"></canvas>
+      </div>
+
+      <!-- コンテスト別詳細テーブル -->
+      <div class="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-200 bg-slate-50">
+          <h2 class="text-sm font-bold text-slate-700">コンテスト別 内訳</h2>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-sm text-left">
+            <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+              <tr>
+                <th class="px-4 py-2.5">コンテスト</th>
+                <th class="px-4 py-2.5 text-right">旧順位 → 新順位</th>
+                <th class="px-4 py-2.5 text-right">旧Perf → 新Perf</th>
+                <th class="px-4 py-2.5 text-right">旧レート → 新レート</th>
+              </tr>
+            </thead>
+            <tbody id="historyTableBody" class="divide-y divide-slate-100"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let recalcData = null;
+    let chartInstance = null;
+
+    // AtCoderの色判定
+    function getRatingColor(rating) {
+      if (rating >= 2800) return '#FF0000'; // 赤
+      if (rating >= 2400) return '#FF8000'; // 橙
+      if (rating >= 2000) return '#C0C000'; // 黄
+      if (rating >= 1600) return '#0000FF'; // 青
+      if (rating >= 1200) return '#00C0C0'; // 水
+      if (rating >= 800)  return '#008000'; // 緑
+      if (rating >= 400)  return '#804000'; // 茶
+      return '#808080';                     // 灰
+    }
+
+    // 初期データのロード
+    async function loadData() {
+      const statusMsg = document.getElementById('statusMsg');
+      try {
+        const res = await fetch('./recalc_data.json');
+        if (!res.ok) throw new Error('データファイルが見つかりません');
+        recalcData = await res.json();
+        statusMsg.textContent = `データ読み込み完了（対象ユーザー数: ${Object.keys(recalcData.users).length.toLocaleString()}人 / 最終更新: ${recalcData.updated_at}）`;
+      } catch (e) {
+        statusMsg.textContent = '※ recalc_data.json が未配置のため、デモ用ダミーデータで動作します。';
+        // 動作確認用のダミーデータ
+        recalcData = {
+          updated_at: 'デモデータ',
+          users: {
+            'chokudai': {
+              old_rating: 2850,
+              new_rating: 2854,
+              history: [
+                { contest: 'ABC430', old_rank: 15, new_rank: 14, old_perf: 2810, new_perf: 2825, old_rate: 2845, new_rate: 2847 },
+                { contest: 'ABC435', old_rank: 10, new_rank: 9,  old_perf: 2900, new_perf: 2918, old_rate: 2850, new_rate: 2854 }
+              ]
+            }
+          }
+        };
+      }
+    }
+
+    // 検索実行
+    document.getElementById('searchForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const rawId = document.getElementById('userIdInput').value.trim();
+      const errorBox = document.getElementById('errorBox');
+      const resultArea = document.getElementById('resultArea');
+
+      errorBox.classList.add('hidden');
+      resultArea.classList.add('hidden');
+
+      if (!recalcData || !recalcData.users) return;
+
+      // 大文字小文字を無視して検索
+      const matchedKey = Object.keys(recalcData.users).find(
+        key => key.toLowerCase() === rawId.toLowerCase()
+      );
+
+      if (!matchedKey) {
+        errorBox.textContent = `ユーザー「${rawId}」のデータが見つかりませんでした（ABC430以降のRated参加がない、またはBAN/退会済みの可能性があります）。`;
+        errorBox.classList.remove('hidden');
+        return;
+      }
+
+      renderResult(matchedKey, recalcData.users[matchedKey]);
+    });
+
+    // 結果の描画
+    function renderResult(userId, user) {
+      const oldEl = document.getElementById('oldRating');
+      const newEl = document.getElementById('newRating');
+      const diffEl = document.getElementById('diffRating');
+
+      oldEl.textContent = user.old_rating;
+      oldEl.style.color = getRatingColor(user.old_rating);
+
+      newEl.textContent = user.new_rating;
+      newEl.style.color = getRatingColor(user.new_rating);
+
+      const diff = user.new_rating - user.old_rating;
+      diffEl.textContent = diff > 0 ? `+${diff}` : `${diff}`;
+      diffEl.className = `text-3xl font-bold mt-1 ${
+        diff > 0 ? 'text-emerald-600' : diff < 0 ? 'text-rose-600' : 'text-slate-600'
+      }`;
+
+      // テーブル更新
+      const tbody = document.getElementById('historyTableBody');
+      tbody.innerHTML = '';
+      user.history.forEach(h => {
+        const tr = document.createElement('tr');
+        const rateDiff = h.new_rate - h.old_rate;
+        const badge = rateDiff !== 0
+          ? `<span class="ml-1 text-xs font-semibold ${rateDiff > 0 ? 'text-emerald-600' : 'text-rose-600'}">(${rateDiff > 0 ? '+' : ''}${rateDiff})</span>`
+          : '';
+        tr.innerHTML = `
+          <td class="px-4 py-2.5 font-medium">${h.contest}</td>
+          <td class="px-4 py-2.5 text-right">${h.old_rank}位 → <b>${h.new_rank}位</b></td>
+          <td class="px-4 py-2.5 text-right">${h.old_perf} → <b>${h.new_perf}</b></td>
+          <td class="px-4 py-2.5 text-right">${h.old_rate} → <b>${h.new_rate}</b>${badge}</td>
+        `;
+        tbody.appendChild(tr);
+      });
+
+      // グラフ描画
+      const ctx = document.getElementById('ratingChart').getContext('2d');
+      if (chartInstance) chartInstance.destroy();
+      chartInstance = new Chart(ctx, {
+        type: 'line',
+        data: {
+          labels: user.history.map(h => h.contest),
+          datasets: [
+            {
+              label: '再計算後（推測）',
+              data: user.history.map(h => h.new_rate),
+              borderColor: '#2563eb',
+              backgroundColor: 'rgba(37, 99, 235, 0.1)',
+              borderWidth: 2.5,
+              tension: 0.2
+            },
+            {
+              label: '現在のレート',
+              data: user.history.map(h => h.old_rate),
+              borderColor: '#94a3b8',
+              borderDash: [5, 5],
+              borderWidth: 2,
+              tension: 0.2
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          plugins: { legend: { position: 'top' } }
+        }
+      });
+
+      document.getElementById('resultArea').classList.remove('hidden');
+    }
+
+    loadData();
+  </script>
+</body>
+</html>
