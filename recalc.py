@@ -222,6 +222,54 @@ def build_initial_states(first_seen, appearances, competitions, aperfs_by_contes
     return states
 
 
+def get_contest_params(cid, rate_change, rows):
+    """
+    コンテスト種別・rate_change・実データから
+    (default_aperf, perf_cap, rated_min, rated_max) を厳密に決定する
+    """
+    cid_low = cid.lower()
+    rc = str(rate_change or "").strip()
+
+    # ABC: Rated ~ 1999, カンストパフォ 2400
+    if cid_low.startswith("abc"):
+        return 1200.0, 2400, 0, 1999
+
+    # AGC: Rated All (または 2000 ~), カンストなし
+    if cid_low.startswith("agc"):
+        return 2000.0, 9999, 0, 9999
+
+    # rate_change から下限・上限をパース (例: "1600 ~ 3199", "1600 ~ 3200", "~ 2799")
+    nums = [int(x) for x in re.findall(r"\d+", rc)]
+    if cid_low.startswith("arc"):
+        if rc.startswith("1600") or (len(nums) == 2 and nums[0] >= 1600):
+            # ARC++ (Div.1): 1600 ~ 3200 が Rated
+            r_max = nums[1] if len(nums) >= 2 else 3200
+            cap = 3600 if r_max >= 3199 else r_max + 400
+            return 2000.0, cap, 1600, r_max
+        elif len(nums) == 2:
+            r_min, r_max = nums[0], nums[1]
+            cap = ((r_max + 1) // 400) * 400 + 400 if r_max % 100 == 99 else r_max + 400
+            return (1600.0 if r_max >= 2400 else 1200.0), cap, r_min, r_max
+        elif len(nums) == 1:
+            r_max = nums[0]
+            cap = ((r_max + 1) // 400) * 400 + 400 if r_max % 100 == 99 else r_max + 400
+            return 1600.0, cap, 0, r_max
+        else:
+            # 実データの最大パフォーマンスからカンストを推定
+            max_p = max((r.get("Performance", 0) for r in rows), default=3200)
+            cap = 3600 if max_p > 3200 else (3200 if max_p > 2800 else 2800)
+            return 1600.0, cap, 0, cap - 400
+
+    # その他企業コン等
+    if rc == "All":
+        return 2000.0, 9999, 0, 9999
+    if len(nums) >= 1:
+        r_max = nums[-1]
+        r_min = nums[0] if len(nums) >= 2 else 0
+        cap = ((r_max + 1) // 400) * 400 + 400 if r_max % 100 == 99 else r_max + 400
+        return 1200.0, cap, r_min, r_max
+    return 1200.0, 2400, 0, 1999
+
 def main():
     t0 = time.time()
     print("C++コンパイル中...", flush=True)
@@ -233,6 +281,7 @@ def main():
         raise RuntimeError("kenkoooo のコンテスト一覧（contests.json）を取得できませんでした")
     abc430 = next((c for c in contests if c["id"] == "abc430"), None)
     start_epoch = abc430["start_epoch_second"] if abc430 else 1760000000
+    now_epoch = int(time.time())
 
     # Rated のコンテストをすべて候補にする（ヒューリスティックは results の ContestType で除外）
     target_contests = [
@@ -249,8 +298,7 @@ def main():
     # results が 404/空 のコンテストは「まだレート更新されていない」ので Competitions にも
     # 含まれておらず、スキップしても k と矛盾しない。
     results = []
-    skipped = []
-    for i, c in enumerate(target_contests, 1):
+    for c in candidate_contests:
         cid = c["id"]
         rows = download_contest(cid)
         if rows and any(r.get("ContestType", 0) != 0 for r in rows):
@@ -273,7 +321,8 @@ def main():
     for cid, rate_change, rows in results:
         alive = [
             r for r in rows
-            if r.get("IsRated") and r.get("UserScreenName") and not r.get("UserIsDeleted")
+            if r["UserScreenName"] not in excluded_uids
+            and r_min <= r.get("OldRating", 0) <= r_max
         ]
         if not alive:
             continue

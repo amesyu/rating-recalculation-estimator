@@ -28,7 +28,7 @@ double calc_raw_perf(const vector<double>& inv_a, double target_rank) {
         for (int i = 0; i < n; ++i) {
             expected += 1.0 / (1.0 + exp_mid * inv_a[i]);
         }
-        if (expected > target_rank) low = mid;
+        if (expected > avg_rank) low = mid;
         else high = mid;
     }
     return low;
@@ -36,10 +36,10 @@ double calc_raw_perf(const vector<double>& inv_a, double target_rank) {
 
 struct UserState {
     string name;
-    int count = 0;          // ABC430以前からの通算Rated参加回数
-    double rate_num = 0.0;  // sum(2^(P_i/800) * 0.9^i)
-    double rate_den = 0.0;  // sum(0.9^i)
-    double aperf_num = 0.0; // sum(P_i * 0.9^i)
+    int count = 0;
+    double rate_num = 0.0;
+    double rate_den = 0.0;
+    double aperf_num = 0.0;
     int latest_old_rate = 0;
 };
 
