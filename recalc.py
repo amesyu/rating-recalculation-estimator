@@ -305,23 +305,26 @@ def detect_removed_users(results):
     - 同じレートのユーザーが 1 人しかいない場合は、前後のレートの順位の間にあるかで判定する。
     - 2 人以上の順位どうしで票数が並ぶレートと、前後のレートと順位が矛盾するレートは、
       判定を保留する（-1 だけ除外する）。現役を誤って除外するより、見逃すほうを選ぶ。
+    - レート 0、Rating / AtCoderRank が無い、比べられる順位が 1 つも無い参加者は、判定せずに残す。
     - ランキングは直近 2 年間 Rated 参加がないユーザーを外すため、対象期間が 2 年を超えたら見直すこと。
     - 判定結果（ユーザー名）はログにも出力にも出さない。
     """
-    snap = {}
-    rated_uids = set()
+    snap = {}        # 判定に使える順位情報（Unrated の行も「正しい順位」の票に使う）
+    rated_uids = set()  # 再計算に含まれる Rated 参加者（main の抽出条件と同じ）
     mismatched = 0
     for _, _, rows in results:
         for r in rows:
             uid = r.get("UserScreenName")
-            if not uid or "AtCoderRank" not in r or "Rating" not in r:
+            if not uid:
+                continue
+            if r.get("IsRated"):
+                rated_uids.add(uid)
+            if "AtCoderRank" not in r or "Rating" not in r:
                 continue
             key = (r["Rating"], r["AtCoderRank"])
             if uid in snap and snap[uid] != key:
                 mismatched += 1
             snap[uid] = key
-            if r.get("IsRated"):
-                rated_uids.add(uid)
     if mismatched:
         # 取得の途中でレート更新があった等。順位の比較が成り立たないので止める。
         raise RuntimeError(f"同じユーザーの Rating / AtCoderRank がコンテスト間で異なります（{mismatched}件）")
@@ -365,6 +368,9 @@ def detect_removed_users(results):
     removed = set()
     n_missing = n_mismatch = n_held = n_unjudgeable = 0
     for uid in rated_uids:
+        if uid not in snap:
+            n_unjudgeable += 1
+            continue  # Rating / AtCoderRank が無く判定できない
         rating, rank = snap[uid]
         if rating <= 0:
             n_unjudgeable += 1
@@ -380,13 +386,19 @@ def detect_removed_users(results):
                 n_mismatch += 1
         else:
             higher, lower = neighbors(rating)
-            if (higher is not None and rank <= higher) or (lower is not None and rank >= lower):
+            if higher is None and lower is None:
+                n_unjudgeable += 1  # 比べられる順位が 1 つも無い
+            elif (higher is not None and rank <= higher) or (lower is not None and rank >= lower):
                 removed.add(uid)
                 n_mismatch += 1
 
-    ratio = len(removed) / max(len(rated_uids), 1)
-    print(f"退会・BAN と判定: {len(removed)}人 / Rated 参加者 {len(rated_uids)}人 ({ratio:.1%}) "
-          f"[順位 -1: {n_missing}人, 順位不一致: {n_mismatch}人, 判定保留: {n_held}人, 判定不能: {n_unjudgeable}人]",
+    # 異常検知の分母は順位情報がある Rated 参加者に限る（欠損が多いと割合が薄まり、すり抜けるため）。
+    # 表示用の総数（rated_users）は再計算に含まれる Rated 参加者全員のまま。
+    n_with_rank = sum(1 for uid in rated_uids if uid in snap)
+    ratio = len(removed) / max(n_with_rank, 1)
+    print(f"退会・BAN と判定: {len(removed)}人 / 順位情報のある Rated 参加者 {n_with_rank}人 ({ratio:.1%}) "
+          f"[Rated 参加者 {len(rated_uids)}人, 順位 -1: {n_missing}人, 順位不一致: {n_mismatch}人, "
+          f"判定保留: {n_held}人, 判定不能: {n_unjudgeable}人]",
           flush=True)
     if ratio > MAX_REMOVED_RATIO:
         raise RuntimeError(f"退会・BAN と判定した割合が大きすぎます（{ratio:.1%}）")

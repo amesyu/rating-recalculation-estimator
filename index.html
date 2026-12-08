@@ -19,7 +19,7 @@
         AtCoder レート再計算シミュレーター
       </h1>
       <p class="text-xs text-slate-500 mt-1">
-        ABC430以降の退会・BANユーザー除外によるレート変動を推測します（非公式ツール）
+        ABC430・ARC209・AGC075以降の退会・BANユーザー除外によるレート変動を推測します（非公式ツール）
       </p>
     </header>
 
@@ -70,7 +70,7 @@
 
       <!-- 推測値の注意書き -->
       <p class="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-4 py-2">
-        ※ BAN と退会を区別できないため両方を除外しています。再計算後の値は実際より高く出ている可能性があります。
+        ※ 除外する退会・BAN ユーザーはこのツールによる推定です。公式の再計算結果とは異なる可能性があります。
         <a href="#removalDetails" id="openRemovalDetails" class="underline font-semibold hover:text-amber-950">判定方法と注意点を見る</a>
       </p>
 
@@ -130,32 +130,41 @@
     <details id="removalDetails" class="group bg-amber-50 border border-amber-200 rounded-xl mt-6 mb-6 text-sm text-slate-700">
       <summary class="cursor-pointer select-none px-4 py-3 font-semibold text-amber-900 flex items-center gap-2 list-none [&::-webkit-details-marker]:hidden">
         <span class="inline-block transition-transform group-open:rotate-90">▶</span>
-        除外ユーザーの判定方法と注意点（推測値が実際より高く出ている可能性があります）
+        除外ユーザーの判定方法と注意点（公式の再計算結果とは異なる可能性があります）
       </summary>
-      <div class="px-5 pb-4 space-y-4 leading-relaxed">
+      <div class="px-5 pb-4 space-y-4 leading-6">
+        <section>
+          <h3 class="font-bold text-slate-800 mb-1">再計算の対象</h3>
+          <p>
+            ABC430・ARC209・AGC075 以降の Rated コンテスト（アルゴリズム）を再計算しています。
+            これらのコンテストに <b>Rated で参加していないユーザーは対象外</b>で、検索しても表示されません。
+          </p>
+        </section>
+
         <section>
           <h3 class="font-bold text-slate-800 mb-1">判定方法</h3>
           <p>
             AtCoder のランキングから消えたユーザーを、退会・BAN したユーザーとみなして除外しています。
             公式の発表ではなく、このツールが同じレートのユーザーの順位と比べて独自に推定したものです。
+            最近 Rated で参加していないだけのユーザーはランキングに残っているため、除外されません。
           </p>
           <p class="mt-1 text-slate-600">
-            順位を比べられず判定できないユーザーは、現役のユーザーを誤って除外しないよう除外せずに残しています。このぶん推測値は<b>低め</b>に出ます。
+            順位を比べられず判定できないユーザーは、現役のユーザーを誤って除外しないよう除外せずに残しています。推測値への影響は、参加者やコンテストによって異なります。
           </p>
         </section>
 
         <section class="bg-white border border-amber-300 rounded-lg px-4 py-3">
-          <h3 class="font-bold text-amber-900 mb-1">BAN と退会は区別できません</h3>
+          <h3 class="font-bold text-amber-900 mb-1">公式の再計算との違い</h3>
           <p>
-            どちらもランキングから消えるため見分けられず、<b>BAN されたユーザーと自分で退会したユーザーの両方を除外</b>しています。
-            公式の再計算で退会者が除外されない場合、表示している<b>順位・パフォーマンス・レートの上昇は実際より大きく出ている可能性</b>があります。
+            公式の再計算では、退会・BAN したユーザーの影響が反映されます（<a href="https://atcoder.jp/posts/zy46m0" target="_blank" rel="noopener" class="underline">レート再計算について</a>）。
+            このツールは退会・BAN したユーザーを順位情報から<b>推定</b>しているため、現役のユーザーを誤って除外したり、退会・BAN したユーザーを見落としたりすると、<b>順位・パフォーマンス・レートが公式の結果とずれます</b>。
           </p>
         </section>
 
         <section id="removalStats" class="hidden">
           <h3 class="font-bold text-slate-800 mb-1">判定結果（最終更新時点）</h3>
           <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-0.5 text-xs">
-            <dt class="text-slate-500">ABC430 以降の Rated 参加者</dt><dd id="statRated" class="font-semibold">-</dd>
+            <dt class="text-slate-500">対象コンテストの Rated 参加者</dt><dd id="statRated" class="font-semibold">-</dd>
             <dt class="text-slate-500">退会・BAN として除外</dt><dd id="statRemoved" class="font-semibold">-</dd>
             <dt class="text-slate-500">判定できず残した</dt><dd id="statKept">-</dd>
           </dl>
@@ -369,7 +378,7 @@
       );
 
       if (!matchedKey) {
-        errorBox.textContent = `ユーザー「${rawId}」のデータが見つかりませんでした（ABC430以降のRated参加がない、またはBAN/退会済みの可能性があります）。`;
+        errorBox.textContent = `ユーザー「${rawId}」のデータが見つかりませんでした（再計算の対象である ABC430・ARC209・AGC075 以降の Rated コンテストに Rated で参加していない、または BAN・退会済みと判定された可能性があります）。`;
         errorBox.classList.remove('hidden');
         return;
       }
