@@ -17,7 +17,8 @@ double f_correction(int n) {
     return (f_n - f_inf) / (sqrt(0.81) / 0.9 - f_inf) * 1200.0;
 }
 
-pair<int, double> calc_perf(const vector<double>& inv_a, double target_rank, int cap) {
+// 順位 target_rank に対する上限適用前のパフォーマンス
+double calc_raw_perf(const vector<double>& inv_a, double target_rank) {
     double low = -4000.0, high = 8000.0;
     int n = inv_a.size();
     for (int iter = 0; iter < 45; ++iter) {
@@ -30,7 +31,7 @@ pair<int, double> calc_perf(const vector<double>& inv_a, double target_rank, int
         if (expected > target_rank) low = mid;
         else high = mid;
     }
-    return {min((int)round(low), cap), low};
+    return low;
 }
 
 struct UserState {
@@ -97,10 +98,16 @@ int main() {
             while (end + 1 < m && entries[end + 1].old_rank == entries[idx].old_rank) {
                 ++end;
             }
-            // パフォーマンス計算には同点者の平均順位を使い、表示には先頭の順位を使う
-            double avg_rank = (idx + 1 + end + 1) / 2.0;
+            // 同点グループは、各順位 (idx+1 .. end+1) のパフォーマンスの平均をとる。
+            // 「平均順位で 1 回計算」すると、大人数の同点（主に最下位）で公式より 60〜80 高くなる。
+            // 表示用の順位はグループ先頭の順位。
             int display_rank = idx + 1;
-            auto [disp_perf, true_perf] = calc_perf(inv_a, avg_rank, cap);
+            double true_perf = 0.0;
+            for (int r = idx + 1; r <= end + 1; ++r) {
+                true_perf += calc_raw_perf(inv_a, r);
+            }
+            true_perf /= (end - idx + 1);
+            int disp_perf = min((int)round(true_perf), cap);
 
             for (int k = idx; k <= end; ++k) {
                 int uidx = entries[k].uid_idx;
