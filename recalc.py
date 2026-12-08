@@ -1,5 +1,6 @@
 import json
 import math
+import re
 import subprocess
 import time
 import urllib.error
@@ -40,12 +41,6 @@ def download_contest(cid):
     return []
 
 def is_black_or_banned(uid):
-    """
-    AtCoderのユーザー履歴APIを確認し、以下のいずれかなら True（除外対象）を返す
-    1. HTTP 404（BAN・アカウント削除）
-    2. 履歴が空、または Rated 履歴が0件（黒コーダー）
-    3. 最新の Rated 履歴の NewRating が 0（黒コーダー）
-    """
     try:
         req = urllib.request.Request(
             f"https://atcoder.jp/users/{uid}/history/json",
@@ -56,16 +51,15 @@ def is_black_or_banned(uid):
                 return False
             history = json.loads(res.read().decode('utf-8'))
             if not history:
-                return True # 履歴が空（黒コーダー）
+                return True
             rated_hist = [h for h in history if h.get("IsRated")]
             if not rated_hist:
-                return True # Rated履歴なし（黒コーダー）
-            latest_rate = rated_hist[-1].get("NewRating", 0)
-            return latest_rate <= 0 # 最新レートが0（黒コーダー）
+                return True
+            return rated_hist[-1].get("NewRating", 0) <= 0
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return True # BAN・退会
-        return False # 一時エラー時は誤除外を防ぐため生存扱い
+            return True
+        return False
     except Exception:
         return False
 
@@ -110,15 +104,53 @@ def estimate_initial_state(old_rating, first_perf, new_rating_after_first):
 
     return best_state
 
-def get_contest_params(cid, rate_change):
+def get_contest_params(cid, rate_change, rows):
+    """
+    コンテスト種別・rate_change・実データから
+    (default_aperf, perf_cap, rated_min, rated_max) を厳密に決定する
+    """
     cid_low = cid.lower()
-    if cid_low.startswith("agc") or rate_change == "All":
-        return 2000.0, 9999
+    rc = str(rate_change or "").strip()
+
+    # ABC: Rated ~ 1999, カンストパフォ 2400
+    if cid_low.startswith("abc"):
+        return 1200.0, 2400, 0, 1999
+
+    # AGC: Rated All (または 2000 ~), カンストなし
+    if cid_low.startswith("agc"):
+        return 2000.0, 9999, 0, 9999
+
+    # rate_change から下限・上限をパース (例: "1600 ~ 3199", "1600 ~ 3200", "~ 2799")
+    nums = [int(x) for x in re.findall(r"\d+", rc)]
     if cid_low.startswith("arc"):
-        if "2799" in str(rate_change) or "2800" in str(rate_change):
-            return 1600.0, 3200
-        return 1400.0, 2800
-    return 1200.0, 2400
+        if rc.startswith("1600") or (len(nums) == 2 and nums[0] >= 1600):
+            # ARC++ (Div.1): 1600 ~ 3200 が Rated
+            r_max = nums[1] if len(nums) >= 2 else 3200
+            cap = 3600 if r_max >= 3199 else r_max + 400
+            return 2000.0, cap, 1600, r_max
+        elif len(nums) == 2:
+            r_min, r_max = nums[0], nums[1]
+            cap = ((r_max + 1) // 400) * 400 + 400 if r_max % 100 == 99 else r_max + 400
+            return (1600.0 if r_max >= 2400 else 1200.0), cap, r_min, r_max
+        elif len(nums) == 1:
+            r_max = nums[0]
+            cap = ((r_max + 1) // 400) * 400 + 400 if r_max % 100 == 99 else r_max + 400
+            return 1600.0, cap, 0, r_max
+        else:
+            # 実データの最大パフォーマンスからカンストを推定
+            max_p = max((r.get("Performance", 0) for r in rows), default=3200)
+            cap = 3600 if max_p > 3200 else (3200 if max_p > 2800 else 2800)
+            return 1600.0, cap, 0, cap - 400
+
+    # その他企業コン等
+    if rc == "All":
+        return 2000.0, 9999, 0, 9999
+    if len(nums) >= 1:
+        r_max = nums[-1]
+        r_min = nums[0] if len(nums) >= 2 else 0
+        cap = ((r_max + 1) // 400) * 400 + 400 if r_max % 100 == 99 else r_max + 400
+        return 1200.0, cap, r_min, r_max
+    return 1200.0, 2400, 0, 1999
 
 def main():
     t0 = time.time()
@@ -147,12 +179,11 @@ def main():
         rated_rows = [r for r in rows if r.get("IsRated") and r.get("UserScreenName")]
         if rated_rows:
             results.append((c, rated_rows))
-            print(f"  取得成功 [{len(results)}]: {cid.upper()} (Rated: {len(rated_rows)}人)", flush=True)
+            print(f"  取得成功 [{len(results)}]: {cid.upper()} (Rated: {len(rated_rows)}人, range: {c.get('rate_change')})", flush=True)
         time.sleep(0.6)
 
     print(f"Ratedコンテスト確定数: {len(results)}件 [{time.time() - t0:.1f}s]", flush=True)
 
-    # 1. UserIsDeleted フラグ、および最終参加回の NewRating == 0（黒コーダー）を即除外
     excluded_uids = set()
     latest_rate_map = {}
     for _, rows in results:
@@ -166,7 +197,6 @@ def main():
         if rate <= 0:
             excluded_uids.add(uid)
 
-    # 2. 直近3コンテストでレート > 0 のユーザーは確実に生存しているのでチェック対象から外す
     recent_alive_uids = set()
     for _, rows in results[-3:]:
         for r in rows:
@@ -174,7 +204,6 @@ def main():
             if r.get("NewRating", r.get("Rating", 0)) > 0 and not r.get("UserIsDeleted"):
                 recent_alive_uids.add(uid)
 
-    # 3. 疑わしいアカウント（直近不参加 かつ 異常な高パフォ or 初参加高パフォ等）をAPIで黒コーダー/BAN判定
     suspect_uids = set()
     for _, rows in results:
         for r in rows:
@@ -200,13 +229,18 @@ def main():
 
     for c, rows in results:
         cid = c["id"]
-        alive = [r for r in rows if r["UserScreenName"] not in excluded_uids]
+        def_aperf, cap, r_min, r_max = get_contest_params(cid, c.get("rate_change", ""), rows)
+
+        # 黒コーダー・BANを除外し、Rated Range内の参加者のみ抽出
+        alive = [
+            r for r in rows
+            if r["UserScreenName"] not in excluded_uids
+            and r_min <= r.get("OldRating", 0) <= r_max
+        ]
         if not alive:
             continue
         rank_key = "Place" if "Place" in alive[0] else "Rank"
         alive.sort(key=lambda x: x[rank_key])
-
-        def_aperf, cap = get_contest_params(cid, c.get("rate_change", ""))
 
         lines = [f"{cid.upper()} {def_aperf} {cap} {len(alive)}"]
         for r in alive:
