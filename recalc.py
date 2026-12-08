@@ -303,6 +303,8 @@ def detect_removed_users(results):
     そこで、レートごとに最も多い順位を「正しい順位」とし、それと合わないユーザーを除外する。
 
     - 同じレートのユーザーが 1 人しかいない場合は、前後のレートの順位の間にあるかで判定する。
+    - 2 人以上の順位どうしで票数が並ぶレートと、前後のレートと順位が矛盾するレートは、
+      判定を保留する（-1 だけ除外する）。現役を誤って除外するより、見逃すほうを選ぶ。
     - ランキングは直近 2 年間 Rated 参加がないユーザーを外すため、対象期間が 2 年を超えたら見直すこと。
     - 判定結果（ユーザー名）はログにも出力にも出さない。
     """
@@ -329,13 +331,29 @@ def detect_removed_users(results):
         if rank > 0:
             by_rating[rating][rank] += 1
     canonical = {}
+    held = set()  # 判定を保留するレート（退会・BAN が確実な -1 だけ除外する）
     for rating, counts in by_rating.items():
         ranked = sorted(counts.values(), reverse=True)
-        # 最多の順位が 2 人以上で、かつ単独首位のときだけ「正しい順位」とする。
-        # 票数が並ぶ（現役と凍結が同数など）と入力順で結果が変わるので、前後のレートで判定する。
-        if ranked[0] >= 2 and (len(ranked) == 1 or ranked[0] > ranked[1]):
+        if ranked[0] >= 2 and len(ranked) > 1 and ranked[0] == ranked[1]:
+            # 2 人以上の順位どうしで票数が並ぶ（現役と凍結が同数など）。どちらが正しいか
+            # results/json だけでは決められないので保留する。
+            held.add(rating)
+        elif ranked[0] >= 2:
             canonical[rating] = max(counts, key=counts.get)
-    known = sorted(canonical)  # 正しい順位が分かっているレート（昇順）
+
+    # 正しい順位は「レートが高いほど小さい」はず。前後と矛盾する組は、どちらかが凍結した
+    # 順位の多数派なので、両方とも使わず保留にする（矛盾がなくなるまで繰り返す）。
+    while True:
+        known = sorted(canonical)
+        bad = set()
+        for lo, hi in zip(known, known[1:]):
+            if canonical[hi] >= canonical[lo]:
+                bad.update((lo, hi))
+        if not bad:
+            break
+        for rating in bad:
+            del canonical[rating]
+            held.add(rating)
 
     def neighbors(rating):
         i = bisect.bisect_left(known, rating)
@@ -351,6 +369,8 @@ def detect_removed_users(results):
             continue  # レート 0 は判定できない
         if rank == -1:
             removed.add(uid)
+        elif rating in held:
+            continue
         elif rating in canonical:
             if rank != canonical[rating]:
                 removed.add(uid)
