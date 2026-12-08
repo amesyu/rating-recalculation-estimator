@@ -271,6 +271,25 @@ def check_no_gaps(target_contests, results, skipped):
             "レート更新済みのはずのコンテストの results を取得できませんでした: " + ", ".join(gaps))
 
 
+def check_no_dropped_contests(prev_path, loaded_cids):
+    """前回の公開データに含まれていたコンテストが今回欠けていたら、上書きせずに止める。
+
+    最後尾の回が一時的に取得できない、全回が 404 になる、などの場合に、
+    履歴の短い（または空の）JSON で上書きするのを防ぐ。
+    """
+    if not loaded_cids:
+        raise RuntimeError("Rated 参加者のいるコンテストを 1 件も取得できませんでした")
+    try:
+        with open(prev_path, encoding="utf-8") as f:
+            prev = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return  # 前回データが無い（初回）場合は比較しない
+    prev_cids = {h["contest"] for u in prev.get("users", {}).values() for h in u.get("history", [])}
+    dropped = sorted(prev_cids - {cid.upper() for cid in loaded_cids})
+    if dropped:
+        raise RuntimeError("前回のデータに含まれていたコンテストを取得できませんでした: " + ", ".join(dropped))
+
+
 # 除外する割合がこれを超えたら判定の異常とみなして止める
 MAX_REMOVED_RATIO = 0.10
 
@@ -311,9 +330,11 @@ def detect_removed_users(results):
             by_rating[rating][rank] += 1
     canonical = {}
     for rating, counts in by_rating.items():
-        rank, n = max(counts.items(), key=lambda x: x[1])
-        if n >= 2:
-            canonical[rating] = rank
+        ranked = sorted(counts.values(), reverse=True)
+        # 最多の順位が 2 人以上で、かつ単独首位のときだけ「正しい順位」とする。
+        # 票数が並ぶ（現役と凍結が同数など）と入力順で結果が変わるので、前後のレートで判定する。
+        if ranked[0] >= 2 and (len(ranked) == 1 or ranked[0] > ranked[1]):
+            canonical[rating] = max(counts, key=counts.get)
     known = sorted(canonical)  # 正しい順位が分かっているレート（昇順）
 
     def neighbors(rating):
@@ -453,6 +474,7 @@ def main():
     )
 
     cpp_json = json.loads(proc.stdout.decode("utf-8"))
+    check_no_dropped_contests("recalc_data.json", [cid for cid, _, _, _ in contest_rows])
     jst = timezone(timedelta(hours=9))
     cpp_json["updated_at"] = datetime.now(jst).strftime("%Y-%m-%d %H:%M JST")
 
