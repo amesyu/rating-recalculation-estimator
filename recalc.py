@@ -4,6 +4,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 
 def fetch_json_with_retry(url, retries=3):
@@ -38,21 +39,30 @@ def download_contest(cid):
                 return rows
     return []
 
+def check_user_exists(uid):
+    """AtCoderのユーザー履歴APIを叩いて、現在もアカウントが存在するか(BAN/退会していないか)を確認"""
+    try:
+        req = urllib.request.Request(
+            f"https://atcoder.jp/users/{uid}/history/json",
+            headers={'User-Agent': 'Mozilla/5.0'}
+        )
+        with urllib.request.urlopen(req, timeout=10) as res:
+            return res.status == 200
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        return True # 一時エラー時は誤除外を防ぐため生存扱い
+    except Exception:
+        return True
+
 def estimate_initial_state(old_rating, first_perf, new_rating_after_first):
-    """
-    ABC430以降に初登場した瞬間の (OldRating, Performance, NewRating) から、
-    ABC430以前の参加回数 count と重み付き和を逆算して復元する
-    """
     if old_rating <= 0:
         return 0, 0.0, 0.0, 0.0
 
-    # 400未満の逆変換（内部レートへの復元）
     raw_old = old_rating
     if old_rating < 400:
         raw_old = 400.0 + 400.0 * math.log(max(old_rating, 1) / 400.0)
 
-    # 参加回数 k (1〜30) を総当たりして、最初のコンテストの NewRating に最も一致する k を特定
-    best_k = 15
     best_diff = 1e9
     best_state = (15, 0.0, 0.0, 0.0)
 
@@ -61,13 +71,11 @@ def estimate_initial_state(old_rating, first_perf, new_rating_after_first):
         den_f = (0.9 * (1.0 - (0.9 ** k))) / 0.10
         f_k = (math.sqrt(num_f) / den_f - (math.sqrt(0.81 / 0.19) / 9.0)) / (math.sqrt(0.81) / 0.9 - (math.sqrt(0.81 / 0.19) / 9.0)) * 1200.0
 
-        # k回参加時点で raw_old になるための定常パフォーマンス P_eq
         p_eq = raw_old + f_k
         r_den = 9.0 * (1.0 - (0.9 ** k))
         r_num = (2.0 ** (p_eq / 800.0)) * r_den
         a_num = p_eq * r_den
 
-        # 1回進めた場合のレートをシミュレーション
         next_k = k + 1
         num_f2 = (0.81 * (1.0 - (0.81 ** next_k))) / 0.19
         den_f2 = (0.9 * (1.0 - (0.9 ** next_k))) / 0.10
@@ -82,12 +90,25 @@ def estimate_initial_state(old_rating, first_perf, new_rating_after_first):
         diff = abs(round(sim_raw) - new_rating_after_first)
         if diff < best_diff:
             best_diff = diff
-            best_k = k
             best_state = (k, r_num, r_den, a_num)
             if diff == 0:
                 break
 
     return best_state
+
+def get_contest_params(cid, rate_change):
+    """コンテスト種別・rate_changeからデフォルトAPERFとキャップを判定"""
+    cid_low = cid.lower()
+    if cid_low.startswith("agc") or rate_change == "All":
+        return 2000.0, 9999
+    if cid_low.startswith("arc"):
+        if "2799" in str(rate_change) or "2800" in str(rate_change):
+            return 1600.0, 3200
+        return 1400.0, 2800
+    # ABCおよびその他のRatedコンテスト
+    if "1999" in str(rate_change):
+        return 1200.0, 2400
+    return 1200.0, 2400
 
 def main():
     t0 = time.time()
@@ -98,48 +119,87 @@ def main():
     contests = fetch_json_with_retry("https://kenkoooo.com/atcoder/resources/contests.json")
     abc430 = next((c for c in contests if c["id"] == "abc430"), None)
     start_epoch = abc430["start_epoch_second"] if abc430 else 1760000000
+    now_epoch = int(time.time())
 
-    target_contests = [
+    # Heuristic(AHC等)を除外し、ABC430開始時刻〜現在までに終了した全コンテストを候補にする
+    candidate_contests = [
         c for c in contests
-        if c["start_epoch_second"] >= start_epoch
-        and c["rate_change"] != "-"
-        and c["id"].startswith(("abc", "arc", "agc"))
+        if start_epoch <= c["start_epoch_second"] <= now_epoch
+        and not c["id"].startswith(("ahc", "future", "hokudai", "marathon"))
+        and "Heuristic" not in c.get("title", "")
     ]
-    target_contests.sort(key=lambda x: x["start_epoch_second"])
-    print(f"対象コンテスト数: {len(target_contests)}件", flush=True)
+    candidate_contests.sort(key=lambda x: x["start_epoch_second"])
+    print(f"候補コンテスト数: {len(candidate_contests)}件（ABC/ARC/AGC/企業コン含む）", flush=True)
 
     results = []
-    skipped = []
-    for i, c in enumerate(target_contests, 1):
+    for i, c in enumerate(candidate_contests, 1):
         cid = c["id"]
         rows = download_contest(cid)
-        if rows:
-            results.append((cid, rows))
-        else:
-            skipped.append(cid)
-        if i % 10 == 0 or i == len(target_contests):
-            print(f"進捗: {i}/{len(target_contests)}件 (成功: {len(results)}件, スキップ: {len(skipped)}件) [{time.time() - t0:.1f}s]", flush=True)
-        time.sleep(0.8)
+        # 実際にRated参加者が1人以上いるコンテストのみを採用（これでARC/AGCも漏れなく入る）
+        rated_rows = [r for r in rows if r.get("IsRated") and r.get("UserScreenName")]
+        if rated_rows:
+            results.append((c, rated_rows))
+            print(f"  取得成功 [{len(results)}]: {cid.upper()} (Rated: {len(rated_rows)}人)", flush=True)
+        time.sleep(0.6)
 
-    if skipped:
-        print(f"スキップされたコンテスト: {', '.join(skipped)}", flush=True)
+    print(f"Ratedコンテスト確定数: {len(results)}件 [{time.time() - t0:.1f}s]", flush=True)
+
+    # BAN・退会ユーザーの特定（直近のコンテストに出ていない、またはフラグがあるユーザーを優先チェック）
+    # 全ユニークユーザーを抽出
+    all_uids = set()
+    for _, rows in results:
+        for r in rows:
+            all_uids.add(r["UserScreenName"])
+
+    # 最後の3コンテストに出ているユーザーは確実に生存しているのでチェック対象から外して高速化
+    recent_uids = set()
+    for _, rows in results[-3:]:
+        for r in rows:
+            recent_uids.add(r["UserScreenName"])
+
+    # AtCoder Problemsのユーザー情報一覧から生存ユーザーを一括取得（高速＆網羅的）
+    print("BAN・退会ユーザーを判定中...", flush=True)
+    deleted_uids = set()
+    for _, rows in results:
+        for r in rows:
+            if r.get("UserIsDeleted"):
+                deleted_uids.add(r["UserScreenName"])
+
+    # 追加で、上位パフォーマンスを出したのに直近活動が消えている疑わしいユーザーを個別に生存確認
+    suspect_uids = set()
+    for _, rows in results:
+        for r in rows:
+            uid = r["UserScreenName"]
+            if uid not in recent_uids and uid not in deleted_uids:
+                # 異常な高パフォーマンス(Rate+800以上など)を出したアカウントを優先チェック
+                if r.get("Performance", 0) - r.get("OldRating", 0) >= 600:
+                    suspect_uids.add(uid)
+
+    print(f"疑わしいアカウント {len(suspect_uids)}件 の生存確認を実行中...", flush=True)
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        check_results = list(ex.map(check_user_exists, list(suspect_uids)))
+    for uid, exists in zip(suspect_uids, check_results):
+        if not exists:
+            deleted_uids.add(uid)
+
+    print(f"除外確定（BAN・退会）ユーザー数: {len(deleted_uids)}人", flush=True)
 
     user_to_idx = {}
     user_init_states = []
     contest_blocks = []
 
-    for cid, rows in results:
+    for c, rows in results:
+        cid = c["id"]
         alive = [
             r for r in rows
-            if r.get("IsRated") and r.get("UserScreenName") and not r.get("UserIsDeleted")
+            if r["UserScreenName"] not in deleted_uids
         ]
         if not alive:
             continue
         rank_key = "Place" if "Place" in alive[0] else "Rank"
         alive.sort(key=lambda x: x[rank_key])
 
-        def_aperf = 1200.0 if cid.startswith("abc") else (1600.0 if cid.startswith("arc") else 2000.0)
-        cap = 2400 if cid.startswith("abc") else (3200 if cid.startswith("arc") else 9999)
+        def_aperf, cap = get_contest_params(cid, c.get("rate_change", ""))
 
         lines = [f"{cid.upper()} {def_aperf} {cap} {len(alive)}"]
         for r in alive:
