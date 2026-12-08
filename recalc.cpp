@@ -17,8 +17,8 @@ double f_correction(int n) {
     return (f_n - f_inf) / (sqrt(0.81) / 0.9 - f_inf) * 1200.0;
 }
 
-pair<int, double> calc_perf(const vector<double>& inv_a, double target_rank, int cap) {
-    double low = -2000.0, high = 6000.0;
+double calc_perf_capped(const vector<double>& inv_a, double avg_rank, int cap) {
+    double low = -2000.0, high = (double)cap + 1000.0;
     int n = inv_a.size();
     for (int iter = 0; iter < 45; ++iter) {
         double mid = (low + high) * 0.5;
@@ -27,18 +27,19 @@ pair<int, double> calc_perf(const vector<double>& inv_a, double target_rank, int
         for (int i = 0; i < n; ++i) {
             expected += 1.0 / (1.0 + exp_mid * inv_a[i]);
         }
-        if (expected > target_rank) low = mid;
+        if (expected > avg_rank) low = mid;
         else high = mid;
     }
-    return {min((int)round(low), cap), low};
+    // カンスト上限で必ず頭打ちにする（超えていてもそれ以上にはしない）
+    return min(low, (double)cap);
 }
 
 struct UserState {
     string name;
-    int count = 0;          // ABC430以前からの通算Rated参加回数
-    double rate_num = 0.0;  // sum(2^(P_i/800) * 0.9^i)
-    double rate_den = 0.0;  // sum(0.9^i)
-    double aperf_num = 0.0; // sum(P_i * 0.9^i)
+    int count = 0;
+    double rate_num = 0.0;
+    double rate_den = 0.0;
+    double aperf_num = 0.0;
     int latest_old_rate = 0;
 };
 
@@ -52,7 +53,7 @@ struct Entry {
 struct HistoryItem {
     int contest_idx;
     int old_rank;
-    double new_rank;
+    int new_rank;
     int old_perf;
     int new_perf;
     int old_rate;
@@ -97,18 +98,24 @@ int main() {
             while (end + 1 < m && entries[end + 1].old_rank == entries[idx].old_rank) {
                 ++end;
             }
-            double new_rank = (idx + 1 + end + 1) / 2.0;
-            auto [disp_perf, true_perf] = calc_perf(inv_a, new_rank, cap);
+            // 表示用順位は同点タイの先頭整数順位 (1, 2, 2, 4...)
+            int disp_rank = idx + 1;
+            // 計算用順位は同点の平均順位
+            double avg_rank = (idx + 1 + end + 1) / 2.0;
+
+            // カンスト適用済みのパフォーマンスを取得
+            double capped_perf = calc_perf_capped(inv_a, avg_rank, cap);
+            int disp_perf = min((int)round(capped_perf), cap);
 
             for (int k = idx; k <= end; ++k) {
                 int uidx = entries[k].uid_idx;
                 auto& u = users[uidx];
 
-                // 漸化式で減衰和をO(1)更新
+                // レート計算・APERF計算ともにカンスト適用済みの値を使用
                 u.count += 1;
-                u.rate_num = 0.9 * (u.rate_num + pow(2.0, true_perf / 800.0));
+                u.rate_num = 0.9 * (u.rate_num + pow(2.0, capped_perf / 800.0));
                 u.rate_den = 0.9 * (u.rate_den + 1.0);
-                u.aperf_num = 0.9 * (u.aperf_num + true_perf);
+                u.aperf_num = 0.9 * (u.aperf_num + capped_perf);
 
                 double raw_rate = 800.0 * log2(u.rate_num / u.rate_den) - f_correction(u.count);
                 if (raw_rate < 400.0) {
@@ -118,7 +125,7 @@ int main() {
 
                 u.latest_old_rate = entries[k].old_rate;
                 user_history[uidx].push_back({
-                    c, entries[k].old_rank, new_rank,
+                    c, entries[k].old_rank, disp_rank,
                     entries[k].old_perf, disp_perf,
                     entries[k].old_rate, new_rate
                 });
