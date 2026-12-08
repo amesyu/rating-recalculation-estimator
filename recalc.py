@@ -18,6 +18,9 @@ NO_CAP = 99999
 
 # 設定すると取得した JSON をこのディレクトリにキャッシュする（開発時の再実行用）
 CACHE_DIR = os.environ.get("RECALC_CACHE_DIR")
+# キャッシュの有効期限（時間）。0 にすると常に取り直す。
+# 退会・BAN で results/json から消えたユーザーを反映するため、期限なしでは使わない。
+CACHE_MAX_AGE_HOURS = float(os.environ.get("RECALC_CACHE_MAX_AGE_HOURS", "6"))
 
 
 class FetchError(Exception):
@@ -45,7 +48,9 @@ def fetch_json_with_retry(url, retries=3, wait_after_request=0.8, use_cache=True
     cache_path = None
     if CACHE_DIR and use_cache:
         cache_path = os.path.join(CACHE_DIR, hashlib.sha1(url.encode()).hexdigest() + ".json")
-        cached = _read_cache(cache_path) if os.path.exists(cache_path) else None
+        fresh = (os.path.exists(cache_path)
+                 and time.time() - os.path.getmtime(cache_path) < CACHE_MAX_AGE_HOURS * 3600)
+        cached = _read_cache(cache_path) if fresh else None
         if cached is not None:
             return cached
 
@@ -85,7 +90,11 @@ def download_contest(cid):
     Competitions もコンテスト前の値になるため、フォールバック先には使わない。
     """
     data = fetch_json_with_retry(f"https://atcoder.jp/contests/{cid}/results/json")
-    return data if isinstance(data, list) else []
+    if data is None:
+        return []
+    if not isinstance(data, list):
+        raise FetchError(f"{cid}: results/json の形式が想定外です ({type(data).__name__})")
+    return data
 
 
 def download_aperfs(cid):
@@ -128,7 +137,26 @@ def f_correction(n):
 def unpositivize_rating(rating):
     if rating >= 400:
         return float(rating)
-    return 400.0 + 400.0 * math.log(max(rating, 1) / 400.0)
+    # 表示レート 0 は補正後 [0, 0.5) の丸めなので、その中央 0.25 とみなす
+    return 400.0 + 400.0 * math.log(max(rating, 0.25) / 400.0)
+
+
+def initial_raw_rating(old_rating, k, first_perf, new_rating_after_first):
+    """k 回参加済みユーザーの、期間内最初のコンテスト直前の内部レート（400 未満補正前）。
+
+    通常は旧レートを逆変換する。旧レートが 0（補正後のレートが 0.5 未満で丸められた）の場合は
+    旧レートから戻せないので、最初のコンテストの (Performance, NewRating) から逆算する。
+    """
+    if old_rating > 0:
+        return unpositivize_rating(old_rating)
+    if new_rating_after_first > 0:
+        rd = 9.0 * (1.0 - (0.9 ** k))
+        rn_after = 0.9 * (rd + 1.0) * (2.0 ** ((unpositivize_rating(new_rating_after_first)
+                                                 + f_correction(k + 1)) / 800.0))
+        rn = rn_after / 0.9 - 2.0 ** (first_perf / 800.0)
+        if rn > 0:
+            return 800.0 * math.log2(rn / rd) - f_correction(k)
+    return unpositivize_rating(0)
 
 
 def estimate_k_fallback(old_rating, first_perf, new_rating_after_first):
@@ -173,16 +201,19 @@ def build_initial_states(first_seen, appearances, competitions, aperfs_by_contes
     base = {}
     k_source = defaultdict(int)
     for uid, (cid, old_r, first_perf, new_r) in first_seen.items():
-        if old_r <= 0:
-            continue
+        # 初参加かどうかは旧レートではなく参加回数で判定する
+        # （表示レートが 0 に丸められた経験者がいるため）
         comp = competitions.get(uid)
         k = comp - appearances[uid] if comp is not None else None
         if k is not None and k >= 1:
             k_source["competitions"] += 1
-        else:
+        elif old_r > 0:
             k = estimate_k_fallback(old_r, first_perf, new_r)
             k_source["fallback"] += 1
-        base[uid] = (k, unpositivize_rating(old_r) + f_correction(k), old_r, cid)
+        else:
+            continue  # 初参加
+        raw_old = initial_raw_rating(old_r, k, first_perf, new_r)
+        base[uid] = (k, raw_old + f_correction(k), old_r, cid)
 
     # 残差補正テーブル
     by_2d, by_k, all_res = defaultdict(list), defaultdict(list), []
@@ -222,6 +253,23 @@ def build_initial_states(first_seen, appearances, competitions, aperfs_by_contes
     return states
 
 
+def check_no_gaps(target_contests, results, skipped):
+    """results が空のコンテストは「まだレート更新されていない」ものに限ってスキップできる。
+
+    アルゴリズムのレート更新はコンテストの順に行われるので、未更新のコンテストは
+    取得できた最後のコンテストより後ろにしか現れない。それより前に空のコンテストがあれば
+    取得漏れなので（k や履歴がずれる）、出力前に異常終了する。
+    """
+    if not results:
+        return
+    order = {c["id"]: i for i, c in enumerate(target_contests, 1)}
+    last_loaded = max(order[cid] for cid, _, _ in results)
+    gaps = [cid for i, cid in skipped if i < last_loaded]
+    if gaps:
+        raise RuntimeError(
+            "レート更新済みのはずのコンテストの results を取得できませんでした: " + ", ".join(gaps))
+
+
 def main():
     t0 = time.time()
     print("C++コンパイル中...", flush=True)
@@ -246,8 +294,6 @@ def main():
 
     # 取得に失敗したコンテストがあると、その参加者の k（= Competitions − 出場回数）がずれるため、
     # download_contest が FetchError を投げたらそのまま異常終了させる（壊れたデータを出さない）。
-    # results が 404/空 のコンテストは「まだレート更新されていない」ので Competitions にも
-    # 含まれておらず、スキップしても k と矛盾しない。
     results = []
     skipped = []
     for i, c in enumerate(target_contests, 1):
@@ -258,12 +304,13 @@ def main():
         elif rows:
             results.append((cid, c["rate_change"], rows))
         else:
-            skipped.append(cid)
+            skipped.append((i, cid))
         if i % 10 == 0 or i == len(target_contests):
             print(f"進捗: {i}/{len(target_contests)}件 (成功: {len(results)}件, スキップ: {len(skipped)}件) [{time.time() - t0:.1f}s]", flush=True)
 
+    check_no_gaps(target_contests, results, skipped)
     if skipped:
-        print(f"results 未公開のためスキップ: {', '.join(skipped)}", flush=True)
+        print(f"results 未公開のためスキップ: {', '.join(cid for _, cid in skipped)}", flush=True)
 
     # Rated 参加者を抽出（退会ユーザーは results/json から行ごと消えている）
     contest_rows = []
