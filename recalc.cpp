@@ -18,7 +18,7 @@ double f_correction(int n) {
 }
 
 pair<int, double> calc_perf(const vector<double>& inv_a, double target_rank, int cap) {
-    double low = -2000.0, high = 6000.0;
+    double low = -4000.0, high = 8000.0;
     int n = inv_a.size();
     for (int iter = 0; iter < 45; ++iter) {
         double mid = (low + high) * 0.5;
@@ -52,7 +52,7 @@ struct Entry {
 struct HistoryItem {
     int contest_idx;
     int old_rank;
-    double new_rank;
+    int new_rank;           // 表示用の Rated 内順位（同点は先頭の順位）
     int old_perf;
     int new_perf;
     int old_rate;
@@ -97,18 +97,23 @@ int main() {
             while (end + 1 < m && entries[end + 1].old_rank == entries[idx].old_rank) {
                 ++end;
             }
-            double new_rank = (idx + 1 + end + 1) / 2.0;
-            auto [disp_perf, true_perf] = calc_perf(inv_a, new_rank, cap);
+            // パフォーマンス計算には同点者の平均順位を使い、表示には先頭の順位を使う
+            double avg_rank = (idx + 1 + end + 1) / 2.0;
+            int display_rank = idx + 1;
+            auto [disp_perf, true_perf] = calc_perf(inv_a, avg_rank, cap);
 
             for (int k = idx; k <= end; ++k) {
                 int uidx = entries[k].uid_idx;
                 auto& u = users[uidx];
 
                 // 漸化式で減衰和をO(1)更新
+                // レート: 上限適用後の整数パフォーマンス（公式 history の Performance）
+                // APerf : 上限適用前の整数パフォーマンス（公式 history の InnerPerformance）
+                double inner_perf = round(true_perf);
                 u.count += 1;
-                u.rate_num = 0.9 * (u.rate_num + pow(2.0, true_perf / 800.0));
+                u.rate_num = 0.9 * (u.rate_num + pow(2.0, disp_perf / 800.0));
                 u.rate_den = 0.9 * (u.rate_den + 1.0);
-                u.aperf_num = 0.9 * (u.aperf_num + true_perf);
+                u.aperf_num = 0.9 * (u.aperf_num + inner_perf);
 
                 double raw_rate = 800.0 * log2(u.rate_num / u.rate_den) - f_correction(u.count);
                 if (raw_rate < 400.0) {
@@ -118,7 +123,7 @@ int main() {
 
                 u.latest_old_rate = entries[k].old_rate;
                 user_history[uidx].push_back({
-                    c, entries[k].old_rank, new_rank,
+                    c, entries[k].old_rank, display_rank,
                     entries[k].old_perf, disp_perf,
                     entries[k].old_rate, new_rate
                 });
