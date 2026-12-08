@@ -110,7 +110,7 @@
             <thead class="bg-slate-50 text-slate-500 border-b border-slate-200 text-xs">
               <tr>
                 <th class="px-4 py-2">コンテスト</th>
-                <th class="px-4 py-2 text-right">旧順位 → 新順位</th>
+                <th class="px-4 py-2 text-right">全体順位 / Rated内順位</th>
                 <th class="px-4 py-2 text-right">旧Perf → 新Perf</th>
                 <th class="px-4 py-2 text-right">旧レート → 新レート</th>
               </tr>
@@ -254,7 +254,7 @@
       const diffText = stepDiff >= 0 ? `+${stepDiff}` : `${stepDiff}`;
       document.getElementById('cardDiff').textContent = `${diffText} (旧${h.old_rate}→新${h.new_rate})`;
 
-      document.getElementById('cardSubInfo').textContent = `旧順位: ${formatOrdinal(h.old_rank)} → 新順位: ${formatOrdinal(h.new_rank)}`;
+      document.getElementById('cardSubInfo').textContent = `全体順位: ${formatOrdinal(h.old_rank)} / Rated内順位: ${formatOrdinal(h.new_rank)}`;
       const cardPerf = document.getElementById('cardPerf');
       cardPerf.textContent = `${h.new_perf} (旧: ${h.old_perf})`;
       cardPerf.style.color = perfColor;
@@ -352,7 +352,7 @@
           : '';
         tr.innerHTML = `
           <td class="px-4 py-2 font-medium">${h.contest}</td>
-          <td class="px-4 py-2 text-right">${h.old_rank}位 → <b>${h.new_rank}位</b></td>
+          <td class="px-4 py-2 text-right">${h.old_rank}位 / <b>${h.new_rank}位</b></td>
           <td class="px-4 py-2 text-right">${h.old_perf} → <b>${h.new_perf}</b></td>
           <td class="px-4 py-2 text-right">
             <span style="color:${getRatingColor(h.old_rate)};font-weight:bold">${h.old_rate}</span> →

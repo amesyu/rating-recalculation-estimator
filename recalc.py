@@ -1,21 +1,73 @@
+import bisect
+import hashlib
 import json
 import math
+import os
 import re
+import statistics
 import subprocess
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
-def fetch_json_with_retry(url, retries=3):
+# 初参加者の内部レート（ABC430 以降は全コンテスト共通で 1200: https://atcoder.jp/posts/1591）
+DEFAULT_APERF = 1200.0
+# 上限なし（AGC 等）を表すパフォーマンス上限
+NO_CAP = 99999
+
+# 設定すると取得した JSON をこのディレクトリにキャッシュする（開発時の再実行用）
+CACHE_DIR = os.environ.get("RECALC_CACHE_DIR")
+# キャッシュの有効期限（時間）。0 にすると常に取り直す。
+# 退会・BAN で results/json から消えたユーザーを反映するため、期限なしでは使わない。
+CACHE_MAX_AGE_HOURS = float(os.environ.get("RECALC_CACHE_MAX_AGE_HOURS", "6"))
+
+
+class FetchError(Exception):
+    """リトライしても取得できなかった（404 以外の失敗）"""
+
+
+def _read_cache(cache_path):
+    try:
+        with open(cache_path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None  # 壊れたキャッシュは無かったことにして取り直す
+
+
+def _write_cache(cache_path, data):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    tmp = cache_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, cache_path)
+
+
+def fetch_json_with_retry(url, retries=3, wait_after_request=0.8, use_cache=True):
+    """JSON を取得する。404 なら None、それ以外でリトライしても失敗したら FetchError。"""
+    cache_path = None
+    if CACHE_DIR and use_cache:
+        cache_path = os.path.join(CACHE_DIR, hashlib.sha1(url.encode()).hexdigest() + ".json")
+        fresh = (os.path.exists(cache_path)
+                 and time.time() - os.path.getmtime(cache_path) < CACHE_MAX_AGE_HOURS * 3600)
+        cached = _read_cache(cache_path) if fresh else None
+        if cached is not None:
+            return cached
+
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
             })
-            with urllib.request.urlopen(req, timeout=20) as res:
-                return json.loads(res.read().decode('utf-8'))
+            with urllib.request.urlopen(req, timeout=30) as res:
+                data = json.loads(res.read().decode('utf-8'))
+            if cache_path and data:
+                try:
+                    _write_cache(cache_path, data)
+                except OSError as e:
+                    print(f"  警告: キャッシュに書き込めません ({cache_path}): {e}", flush=True)
+            return data
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
@@ -26,131 +78,313 @@ def fetch_json_with_retry(url, retries=3):
             wait = 2.0 * (attempt + 1)
             print(f"  通信エラー ({url}): {e} -> {wait}s後にリトライ", flush=True)
             time.sleep(wait)
-    return None
+        finally:
+            # 成否にかかわらずリクエストの間隔を空ける
+            time.sleep(wait_after_request)
+    raise FetchError(url)
+
 
 def download_contest(cid):
-    for url in [
-        f"https://atcoder.jp/contests/{cid}/results/json",
-        f"https://atcoder.jp/contests/{cid}/standings/json"
-    ]:
-        data = fetch_json_with_retry(url)
-        if data:
-            rows = data if isinstance(data, list) else data.get("StandingsData", [])
-            if rows:
-                return rows
-    return []
+    """results/json の行を返す。まだレート更新されていない（404/空）なら []。
 
-def is_black_or_banned(uid):
+    standings/json には OldRating / Performance / NewRating / ContestType が無く、
+    Competitions もコンテスト前の値になるため、フォールバック先には使わない。
+    """
+    data = fetch_json_with_retry(f"https://atcoder.jp/contests/{cid}/results/json")
+    if data is None:
+        return []
+    if not isinstance(data, list):
+        raise FetchError(f"{cid}: results/json の形式が想定外です ({type(data).__name__})")
+    return data
+
+
+def download_aperfs(cid):
+    """ac-predictor が公開しているコンテスト開始時点の APerf（無い/壊れている場合は空）"""
     try:
-        req = urllib.request.Request(
-            f"https://atcoder.jp/users/{uid}/history/json",
-            headers={'User-Agent': 'Mozilla/5.0'}
-        )
-        with urllib.request.urlopen(req, timeout=10) as res:
-            if res.status != 200:
-                return False
-            history = json.loads(res.read().decode('utf-8'))
-            if not history:
-                return True
-            rated_hist = [h for h in history if h.get("IsRated")]
-            if not rated_hist:
-                return True
-            return rated_hist[-1].get("NewRating", 0) <= 0
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return True
-        return False
-    except Exception:
-        return False
+        data = fetch_json_with_retry(f"https://data.ac-predictor.com/aperfs/{cid}.json")
+    except FetchError:
+        print(f"  {cid}: ac-predictor の APerf を取得できず（推定値で代用）", flush=True)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {u: float(a) for u, a in data.items()
+            if isinstance(a, (int, float)) and math.isfinite(a)}
 
-def estimate_initial_state(old_rating, first_perf, new_rating_after_first):
-    if old_rating <= 0:
-        return 0, 0.0, 0.0, 0.0
 
-    raw_old = old_rating
-    if old_rating < 400:
-        raw_old = 400.0 + 400.0 * math.log(max(old_rating, 1) / 400.0)
+def perf_cap_from_rate_change(rate_change):
+    """kenkoooo の rate_change（例: ' ~ 1999', '1200 ~ 2799', '2000 ~'）からパフォーマンス上限を求める。
+    公式の上限は Rated 範囲の上限 + 401（範囲上限が無い/4000 以上なら上限なし）。"""
+    s = (rate_change or "").replace("～", "~").strip()
+    if "~" not in s:
+        return NO_CAP
+    m = re.match(r"\s*(\d+)", s.split("~", 1)[1])
+    if not m:
+        if s.split("~", 1)[1].strip():
+            print(f"  警告: rate_change '{rate_change}' の上限を解釈できないため上限なしとして扱います", flush=True)
+        return NO_CAP
+    upper = int(m.group(1))
+    if upper >= 4000:
+        return NO_CAP
+    return upper + 401
 
-    best_diff = 1e9
-    best_state = (15, 0.0, 0.0, 0.0)
 
+def f_correction(n):
+    num_f = (0.81 * (1.0 - (0.81 ** n))) / 0.19
+    den_f = (0.9 * (1.0 - (0.9 ** n))) / 0.10
+    f_inf = math.sqrt(0.81 / 0.19) / 9.0
+    return (math.sqrt(num_f) / den_f - f_inf) / (math.sqrt(0.81) / 0.9 - f_inf) * 1200.0
+
+
+def unpositivize_rating(rating):
+    if rating >= 400:
+        return float(rating)
+    # 表示レート 0 は補正後 [0, 0.5) の丸めなので、その中央 0.25 とみなす
+    return 400.0 + 400.0 * math.log(max(rating, 0.25) / 400.0)
+
+
+def initial_raw_rating(old_rating, k, first_perf, new_rating_after_first):
+    """k 回参加済みユーザーの、期間内最初のコンテスト直前の内部レート（400 未満補正前）。
+
+    通常は旧レートを逆変換する。旧レートが 0（補正後のレートが 0.5 未満で丸められた）の場合は
+    旧レートから戻せないので、最初のコンテストの (Performance, NewRating) から逆算する。
+    """
+    if old_rating > 0:
+        return unpositivize_rating(old_rating)
+    if new_rating_after_first > 0:
+        rd = 9.0 * (1.0 - (0.9 ** k))
+        rn_after = 0.9 * (rd + 1.0) * (2.0 ** ((unpositivize_rating(new_rating_after_first)
+                                                 + f_correction(k + 1)) / 800.0))
+        rn = rn_after / 0.9 - 2.0 ** (first_perf / 800.0)
+        if rn > 0:
+            return 800.0 * math.log2(rn / rd) - f_correction(k)
+    return unpositivize_rating(0)
+
+
+def estimate_k_fallback(old_rating, first_perf, new_rating_after_first):
+    """Competitions が使えない場合の参加回数 k の推定。
+    最初のコンテストの (OldRating, Performance, NewRating) に最も合う k を総当たりで探す。"""
+    raw_old = unpositivize_rating(old_rating)
+    best_k, best_diff = 15, 1e9
     for k in range(1, 35):
-        num_f = (0.81 * (1.0 - (0.81 ** k))) / 0.19
-        den_f = (0.9 * (1.0 - (0.9 ** k))) / 0.10
-        f_k = (math.sqrt(num_f) / den_f - (math.sqrt(0.81 / 0.19) / 9.0)) / (math.sqrt(0.81) / 0.9 - (math.sqrt(0.81 / 0.19) / 9.0)) * 1200.0
-
-        p_eq = raw_old + f_k
         r_den = 9.0 * (1.0 - (0.9 ** k))
-        r_num = (2.0 ** (p_eq / 800.0)) * r_den
-        a_num = p_eq * r_den
-
-        next_k = k + 1
-        num_f2 = (0.81 * (1.0 - (0.81 ** next_k))) / 0.19
-        den_f2 = (0.9 * (1.0 - (0.9 ** next_k))) / 0.10
-        f_k2 = (math.sqrt(num_f2) / den_f2 - (math.sqrt(0.81 / 0.19) / 9.0)) / (math.sqrt(0.81) / 0.9 - (math.sqrt(0.81 / 0.19) / 9.0)) * 1200.0
-
+        r_num = (2.0 ** ((raw_old + f_correction(k)) / 800.0)) * r_den
         next_r_num = 0.9 * (r_num + (2.0 ** (first_perf / 800.0)))
         next_r_den = 0.9 * (r_den + 1.0)
-        sim_raw = 800.0 * math.log2(next_r_num / next_r_den) - f_k2
+        sim_raw = 800.0 * math.log2(next_r_num / next_r_den) - f_correction(k + 1)
         if sim_raw < 400.0:
             sim_raw = 400.0 * math.exp((sim_raw - 400.0) / 400.0)
-
         diff = abs(round(sim_raw) - new_rating_after_first)
         if diff < best_diff:
-            best_diff = diff
-            best_state = (k, r_num, r_den, a_num)
+            best_diff, best_k = diff, k
             if diff == 0:
                 break
+    return best_k
 
-    return best_state
 
-def get_contest_params(cid, rate_change, rows):
+def k_bucket(k):
+    if k <= 10:
+        return k
+    for hi in (15, 20, 30, 50):
+        if k <= hi:
+            return hi
+    return 999
+
+
+def build_initial_states(first_seen, appearances, competitions, aperfs_by_contest):
+    """各ユーザーの ABC430 以降最初の出場直前の状態 (count, rate_num, rate_den, aperf_num) を作る。
+
+    - k（それまでの Rated 参加回数）は Competitions − 期間内の出場回数 で求める。
+    - rate_num / rate_den は旧レートと k から厳密に復元できる。
+    - APerf は ac-predictor の値を優先し、無い場合は
+      「内部レート + f(k) + 残差補正」で推定する（ac-predictor-temporary-fix と同じ方針）。
+      残差補正は、APerf が分かっているユーザーの (真の APerf − 内部レート − f(k)) の中央値。
     """
-    コンテスト種別・rate_change・実データから
-    (default_aperf, perf_cap, rated_min, rated_max) を厳密に決定する
-    """
-    cid_low = cid.lower()
-    rc = str(rate_change or "").strip()
-
-    # ABC: Rated ~ 1999, カンストパフォ 2400
-    if cid_low.startswith("abc"):
-        return 1200.0, 2400, 0, 1999
-
-    # AGC: Rated All (または 2000 ~), カンストなし
-    if cid_low.startswith("agc"):
-        return 2000.0, 9999, 0, 9999
-
-    # rate_change から下限・上限をパース (例: "1600 ~ 3199", "1600 ~ 3200", "~ 2799")
-    nums = [int(x) for x in re.findall(r"\d+", rc)]
-    if cid_low.startswith("arc"):
-        if rc.startswith("1600") or (len(nums) == 2 and nums[0] >= 1600):
-            # ARC++ (Div.1): 1600 ~ 3200 が Rated
-            r_max = nums[1] if len(nums) >= 2 else 3200
-            cap = 3600 if r_max >= 3199 else r_max + 400
-            return 2000.0, cap, 1600, r_max
-        elif len(nums) == 2:
-            r_min, r_max = nums[0], nums[1]
-            cap = ((r_max + 1) // 400) * 400 + 400 if r_max % 100 == 99 else r_max + 400
-            return (1600.0 if r_max >= 2400 else 1200.0), cap, r_min, r_max
-        elif len(nums) == 1:
-            r_max = nums[0]
-            cap = ((r_max + 1) // 400) * 400 + 400 if r_max % 100 == 99 else r_max + 400
-            return 1600.0, cap, 0, r_max
+    base = {}
+    k_source = defaultdict(int)
+    for uid, (cid, old_r, first_perf, new_r) in first_seen.items():
+        # 初参加かどうかは旧レートではなく参加回数で判定する
+        # （表示レートが 0 に丸められた経験者がいるため）
+        comp = competitions.get(uid)
+        k = comp - appearances[uid] if comp is not None else None
+        if k is not None and k >= 1:
+            k_source["competitions"] += 1
+        elif old_r > 0:
+            k = estimate_k_fallback(old_r, first_perf, new_r)
+            k_source["fallback"] += 1
         else:
-            # 実データの最大パフォーマンスからカンストを推定
-            max_p = max((r.get("Performance", 0) for r in rows), default=3200)
-            cap = 3600 if max_p > 3200 else (3200 if max_p > 2800 else 2800)
-            return 1600.0, cap, 0, cap - 400
+            continue  # 初参加
+        raw_old = initial_raw_rating(old_r, k, first_perf, new_r)
+        base[uid] = (k, raw_old + f_correction(k), old_r, cid)
 
-    # その他企業コン等
-    if rc == "All":
-        return 2000.0, 9999, 0, 9999
-    if len(nums) >= 1:
-        r_max = nums[-1]
-        r_min = nums[0] if len(nums) >= 2 else 0
-        cap = ((r_max + 1) // 400) * 400 + 400 if r_max % 100 == 99 else r_max + 400
-        return 1200.0, cap, r_min, r_max
-    return 1200.0, 2400, 0, 1999
+    # 残差補正テーブル
+    by_2d, by_k, all_res = defaultdict(list), defaultdict(list), []
+    for uid, (k, est, old_r, cid) in base.items():
+        true_aperf = aperfs_by_contest.get(cid, {}).get(uid)
+        if true_aperf is None:
+            continue
+        res = true_aperf - est
+        by_2d[(k_bucket(k), min(old_r // 400, 7))].append(res)
+        by_k[k_bucket(k)].append(res)
+        all_res.append(res)
+    global_med = statistics.median(all_res) if all_res else 0.0
+
+    def residual(k, old_r):
+        v = by_2d.get((k_bucket(k), min(old_r // 400, 7)), [])
+        if len(v) >= 30:
+            return statistics.median(v)
+        v = by_k.get(k_bucket(k), [])
+        if len(v) >= 30:
+            return statistics.median(v)
+        return global_med
+
+    states = {}
+    n_known = 0
+    for uid, (k, est, old_r, cid) in base.items():
+        rate_den = 9.0 * (1.0 - (0.9 ** k))
+        rate_num = rate_den * (2.0 ** (est / 800.0))
+        aperf = aperfs_by_contest.get(cid, {}).get(uid)
+        if aperf is None:
+            aperf = est + residual(k, old_r)
+        else:
+            n_known += 1
+        states[uid] = (k, rate_num, rate_den, aperf * rate_den)
+
+    print(f"初期状態: 経験者 {len(base)}人 (APerf: ac-predictor {n_known}人 / 推定 {len(base) - n_known}人, "
+          f"残差中央値 {global_med:+.1f}) k算出: {dict(k_source)}", flush=True)
+    return states
+
+
+def check_no_gaps(target_contests, results, skipped):
+    """results が空のコンテストは「まだレート更新されていない」ものに限ってスキップできる。
+
+    アルゴリズムのレート更新はコンテストの順に行われるので、未更新のコンテストは
+    取得できた最後のコンテストより後ろにしか現れない。それより前に空のコンテストがあれば
+    取得漏れなので（k や履歴がずれる）、出力前に異常終了する。
+    """
+    if not results:
+        return
+    order = {c["id"]: i for i, c in enumerate(target_contests, 1)}
+    last_loaded = max(order[cid] for cid, _, _ in results)
+    gaps = [cid for i, cid in skipped if i < last_loaded]
+    if gaps:
+        raise RuntimeError(
+            "レート更新済みのはずのコンテストの results を取得できませんでした: " + ", ".join(gaps))
+
+
+def check_no_dropped_contests(prev_path, loaded_cids):
+    """前回の公開データに含まれていたコンテストが今回欠けていたら、上書きせずに止める。
+
+    最後尾の回が一時的に取得できない、全回が 404 になる、などの場合に、
+    履歴の短い（または空の）JSON で上書きするのを防ぐ。
+    """
+    if not loaded_cids:
+        raise RuntimeError("Rated 参加者のいるコンテストを 1 件も取得できませんでした")
+    try:
+        with open(prev_path, encoding="utf-8") as f:
+            prev = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return  # 前回データが無い（初回）場合は比較しない
+    prev_cids = {h["contest"] for u in prev.get("users", {}).values() for h in u.get("history", [])}
+    dropped = sorted(prev_cids - {cid.upper() for cid in loaded_cids})
+    if dropped:
+        raise RuntimeError("前回のデータに含まれていたコンテストを取得できませんでした: " + ", ".join(dropped))
+
+
+# 除外する割合がこれを超えたら判定の異常とみなして止める
+MAX_REMOVED_RATIO = 0.10
+
+
+def detect_removed_users(results):
+    """退会・BAN したユーザーを results/json だけから判定する（追加の通信なし）。
+
+    退会・BAN したユーザーも results/json に Rated の行として残るが、各行の AtCoderRank
+    （取得時点のランキング順位）は、ランキングから外れたことで -1 になるか、外れた時点の
+    値のまま止まる。一方、ランキングにいるユーザーは同じ Rating なら同じ AtCoderRank になる。
+    そこで、レートごとに最も多い順位を「正しい順位」とし、それと合わないユーザーを除外する。
+
+    - 同じレートのユーザーが 1 人しかいない場合は、前後のレートの順位の間にあるかで判定する。
+    - 2 人以上の順位どうしで票数が並ぶレートと、前後のレートと順位が矛盾するレートは、
+      判定を保留する（-1 だけ除外する）。現役を誤って除外するより、見逃すほうを選ぶ。
+    - ランキングは直近 2 年間 Rated 参加がないユーザーを外すため、対象期間が 2 年を超えたら見直すこと。
+    - 判定結果（ユーザー名）はログにも出力にも出さない。
+    """
+    snap = {}
+    rated_uids = set()
+    mismatched = 0
+    for _, _, rows in results:
+        for r in rows:
+            uid = r.get("UserScreenName")
+            if not uid or "AtCoderRank" not in r or "Rating" not in r:
+                continue
+            key = (r["Rating"], r["AtCoderRank"])
+            if uid in snap and snap[uid] != key:
+                mismatched += 1
+            snap[uid] = key
+            if r.get("IsRated"):
+                rated_uids.add(uid)
+    if mismatched:
+        # 取得の途中でレート更新があった等。順位の比較が成り立たないので止める。
+        raise RuntimeError(f"同じユーザーの Rating / AtCoderRank がコンテスト間で異なります（{mismatched}件）")
+
+    by_rating = defaultdict(lambda: defaultdict(int))
+    for rating, rank in snap.values():
+        if rank > 0:
+            by_rating[rating][rank] += 1
+    canonical = {}
+    held = set()  # 判定を保留するレート（退会・BAN が確実な -1 だけ除外する）
+    for rating, counts in by_rating.items():
+        ranked = sorted(counts.values(), reverse=True)
+        if ranked[0] >= 2 and len(ranked) > 1 and ranked[0] == ranked[1]:
+            # 2 人以上の順位どうしで票数が並ぶ（現役と凍結が同数など）。どちらが正しいか
+            # results/json だけでは決められないので保留する。
+            held.add(rating)
+        elif ranked[0] >= 2:
+            canonical[rating] = max(counts, key=counts.get)
+
+    # 正しい順位は「レートが高いほど小さい」はず。前後と矛盾する組は、どちらかが凍結した
+    # 順位の多数派なので、両方とも使わず保留にする（矛盾がなくなるまで繰り返す）。
+    while True:
+        known = sorted(canonical)
+        bad = set()
+        for lo, hi in zip(known, known[1:]):
+            if canonical[hi] >= canonical[lo]:
+                bad.update((lo, hi))
+        if not bad:
+            break
+        for rating in bad:
+            del canonical[rating]
+            held.add(rating)
+
+    def neighbors(rating):
+        i = bisect.bisect_left(known, rating)
+        lower = canonical[known[i - 1]] if i > 0 else None             # 下のレートの順位（大きい）
+        j = bisect.bisect_right(known, rating)
+        higher = canonical[known[j]] if j < len(known) else None       # 上のレートの順位（小さい）
+        return higher, lower
+
+    removed = set()
+    for uid in rated_uids:
+        rating, rank = snap[uid]
+        if rating <= 0:
+            continue  # レート 0 は判定できない
+        if rank == -1:
+            removed.add(uid)
+        elif rating in held:
+            continue
+        elif rating in canonical:
+            if rank != canonical[rating]:
+                removed.add(uid)
+        else:
+            higher, lower = neighbors(rating)
+            if (higher is not None and rank <= higher) or (lower is not None and rank >= lower):
+                removed.add(uid)
+
+    ratio = len(removed) / max(len(rated_uids), 1)
+    print(f"退会・BAN と判定: {len(removed)}人 / Rated 参加者 {len(rated_uids)}人 ({ratio:.1%})", flush=True)
+    if ratio > MAX_REMOVED_RATIO:
+        raise RuntimeError(f"退会・BAN と判定した割合が大きすぎます（{ratio:.1%}）")
+    return removed
+
 
 def main():
     t0 = time.time()
@@ -158,112 +392,97 @@ def main():
     subprocess.run(["g++", "-O3", "recalc.cpp", "-o", "recalc_bin"], check=True)
 
     print("コンテスト一覧を取得中...", flush=True)
-    contests = fetch_json_with_retry("https://kenkoooo.com/atcoder/resources/contests.json")
+    contests = fetch_json_with_retry("https://kenkoooo.com/atcoder/resources/contests.json", use_cache=False)
+    if not isinstance(contests, list):
+        raise RuntimeError("kenkoooo のコンテスト一覧（contests.json）を取得できませんでした")
     abc430 = next((c for c in contests if c["id"] == "abc430"), None)
     start_epoch = abc430["start_epoch_second"] if abc430 else 1760000000
-    now_epoch = int(time.time())
 
-    candidate_contests = [
+    # Rated のコンテストをすべて候補にする（ヒューリスティックは results の ContestType で除外）
+    target_contests = [
         c for c in contests
-        if start_epoch <= c["start_epoch_second"] <= now_epoch
-        and not c["id"].startswith(("ahc", "future", "hokudai", "marathon"))
-        and "Heuristic" not in c.get("title", "")
+        if c["start_epoch_second"] >= start_epoch
+        and c["rate_change"] != "-"
+        and not c["id"].startswith("ahc")
     ]
-    candidate_contests.sort(key=lambda x: x["start_epoch_second"])
-    print(f"候補コンテスト数: {len(candidate_contests)}件", flush=True)
+    target_contests.sort(key=lambda x: x["start_epoch_second"])
+    print(f"候補コンテスト数: {len(target_contests)}件", flush=True)
 
+    # 取得に失敗したコンテストがあると、その参加者の k（= Competitions − 出場回数）がずれるため、
+    # download_contest が FetchError を投げたらそのまま異常終了させる（壊れたデータを出さない）。
     results = []
-    for c in candidate_contests:
+    skipped = []
+    for i, c in enumerate(target_contests, 1):
         cid = c["id"]
         rows = download_contest(cid)
-        rated_rows = [r for r in rows if r.get("IsRated") and r.get("UserScreenName")]
-        if rated_rows:
-            results.append((c, rated_rows))
-            print(f"  取得成功 [{len(results)}]: {cid.upper()} (Rated: {len(rated_rows)}人, range: {c.get('rate_change')})", flush=True)
-        time.sleep(0.6)
+        if rows and any(r.get("ContestType", 0) != 0 for r in rows):
+            print(f"  {cid}: アルゴリズム以外のコンテストのため除外", flush=True)
+        elif rows:
+            results.append((cid, c["rate_change"], rows))
+        else:
+            skipped.append((i, cid))
+        if i % 10 == 0 or i == len(target_contests):
+            print(f"進捗: {i}/{len(target_contests)}件 (成功: {len(results)}件, スキップ: {len(skipped)}件) [{time.time() - t0:.1f}s]", flush=True)
 
-    print(f"Ratedコンテスト確定数: {len(results)}件 [{time.time() - t0:.1f}s]", flush=True)
+    check_no_gaps(target_contests, results, skipped)
+    if skipped:
+        print(f"results 未公開のためスキップ: {', '.join(cid for _, cid in skipped)}", flush=True)
 
-    excluded_uids = set()
-    latest_rate_map = {}
-    for _, rows in results:
-        for r in rows:
-            uid = r["UserScreenName"]
-            if r.get("UserIsDeleted"):
-                excluded_uids.add(uid)
-            latest_rate_map[uid] = r.get("NewRating", r.get("Rating", 0))
+    # 退会・BAN したユーザーは results/json に残っているので、判定して全コンテストから除く
+    removed = detect_removed_users(results)
 
-    for uid, rate in latest_rate_map.items():
-        if rate <= 0:
-            excluded_uids.add(uid)
-
-    recent_alive_uids = set()
-    for _, rows in results[-3:]:
-        for r in rows:
-            uid = r["UserScreenName"]
-            if r.get("NewRating", r.get("Rating", 0)) > 0 and not r.get("UserIsDeleted"):
-                recent_alive_uids.add(uid)
-
-    suspect_uids = set()
-    for _, rows in results:
-        for r in rows:
-            uid = r["UserScreenName"]
-            if uid not in recent_alive_uids and uid not in excluded_uids:
-                perf = r.get("Performance", 0)
-                old_r = r.get("OldRating", 0)
-                if (perf - old_r >= 500) or (old_r == 0 and perf >= 1200):
-                    suspect_uids.add(uid)
-
-    print(f"黒コーダー・BAN判定チェック対象: {len(suspect_uids)}件...", flush=True)
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        check_results = list(ex.map(is_black_or_banned, list(suspect_uids)))
-    for uid, is_excluded in zip(suspect_uids, check_results):
-        if is_excluded:
-            excluded_uids.add(uid)
-
-    print(f"除外確定（黒コーダー・BAN）ユーザー数: {len(excluded_uids)}人", flush=True)
-
-    user_to_idx = {}
-    user_init_states = []
-    contest_blocks = []
-
-    for c, rows in results:
-        cid = c["id"]
-        def_aperf, cap, r_min, r_max = get_contest_params(cid, c.get("rate_change", ""), rows)
-
-        # 黒コーダー・BANを除外し、Rated Range内の参加者のみ抽出
+    # Rated 参加者を抽出
+    contest_rows = []
+    first_seen = {}
+    appearances = defaultdict(int)
+    competitions = {}
+    for cid, rate_change, rows in results:
         alive = [
             r for r in rows
-            if r["UserScreenName"] not in excluded_uids
-            and r_min <= r.get("OldRating", 0) <= r_max
+            if r.get("IsRated") and r.get("UserScreenName") and r["UserScreenName"] not in removed
         ]
         if not alive:
             continue
         rank_key = "Place" if "Place" in alive[0] else "Rank"
         alive.sort(key=lambda x: x[rank_key])
-
-        lines = [f"{cid.upper()} {def_aperf} {cap} {len(alive)}"]
+        contest_rows.append((cid, rate_change, rank_key, alive))
         for r in alive:
             uid = r["UserScreenName"]
-            old_r = r.get("OldRating", 0)
-            old_perf = r.get("Performance", 0)
-            old_rate = r.get("NewRating", r.get("Rating", 0))
+            appearances[uid] += 1
+            if uid not in first_seen:
+                first_seen[uid] = (cid, r.get("OldRating", 0), r.get("Performance", 0),
+                                   r.get("NewRating", r.get("Rating", 0)))
+            if "Competitions" in r:
+                competitions[uid] = r["Competitions"]
 
+    # 各ユーザーが初登場したコンテストの APerf を ac-predictor から取得
+    need = sorted({v[0] for v in first_seen.values() if v[1] > 0})
+    print(f"ac-predictor の APerf を取得中（{len(need)}件）...", flush=True)
+    aperfs_by_contest = {cid: download_aperfs(cid) for cid in need}
+    missing = [cid for cid, a in aperfs_by_contest.items() if not a]
+    if missing:
+        print(f"  APerf データなし: {', '.join(missing)}", flush=True)
+
+    init_states = build_initial_states(first_seen, appearances, competitions, aperfs_by_contest)
+
+    user_to_idx = {}
+    contest_blocks = []
+    for cid, rate_change, rank_key, alive in contest_rows:
+        cap = perf_cap_from_rate_change(rate_change)
+        lines = [f"{cid.upper()} {DEFAULT_APERF} {cap} {len(alive)}"]
+        for r in alive:
+            uid = r["UserScreenName"]
             if uid not in user_to_idx:
                 user_to_idx[uid] = len(user_to_idx)
-                init_state = estimate_initial_state(old_r, old_perf, old_rate)
-                user_init_states.append(init_state)
-
-            uidx = user_to_idx[uid]
-            old_rank = r[rank_key]
-            lines.append(f"{uidx} {old_rank} {old_perf} {old_rate}")
+            lines.append(f"{user_to_idx[uid]} {r[rank_key]} {r.get('Performance', 0)} "
+                         f"{r.get('NewRating', r.get('Rating', 0))}")
         contest_blocks.append("\n".join(lines))
 
     header = [f"{len(user_to_idx)} {len(contest_blocks)}"]
-    users_part = [
-        f"{uid} {st[0]} {st[1]:.10f} {st[2]:.10f} {st[3]:.10f}"
-        for uid, st in zip(user_to_idx.keys(), user_init_states)
-    ]
+    users_part = []
+    for uid in user_to_idx:
+        st = init_states.get(uid, (0, 0.0, 0.0, 0.0))
+        users_part.append(f"{uid} {st[0]} {st[1]:.10f} {st[2]:.10f} {st[3]:.10f}")
     cpp_input = "\n".join(header + users_part + contest_blocks) + "\n"
 
     print(f"C++計算実行中（ユーザー数: {len(user_to_idx)}人 / コンテスト数: {len(contest_blocks)}件）...", flush=True)
@@ -275,6 +494,7 @@ def main():
     )
 
     cpp_json = json.loads(proc.stdout.decode("utf-8"))
+    check_no_dropped_contests("recalc_data.json", [cid for cid, _, _, _ in contest_rows])
     jst = timezone(timedelta(hours=9))
     cpp_json["updated_at"] = datetime.now(jst).strftime("%Y-%m-%d %H:%M JST")
 
@@ -282,6 +502,7 @@ def main():
         json.dump(cpp_json, f, ensure_ascii=False, separators=(",", ":"))
 
     print(f"全処理完了！ [{time.time() - t0:.1f}s]", flush=True)
+
 
 if __name__ == "__main__":
     main()
