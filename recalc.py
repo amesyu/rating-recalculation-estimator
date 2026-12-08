@@ -39,21 +39,35 @@ def download_contest(cid):
                 return rows
     return []
 
-def check_user_exists(uid):
-    """AtCoderのユーザー履歴APIを叩いて、現在もアカウントが存在するか(BAN/退会していないか)を確認"""
+def is_black_or_banned(uid):
+    """
+    AtCoderのユーザー履歴APIを確認し、以下のいずれかなら True（除外対象）を返す
+    1. HTTP 404（BAN・アカウント削除）
+    2. 履歴が空、または Rated 履歴が0件（黒コーダー）
+    3. 最新の Rated 履歴の NewRating が 0（黒コーダー）
+    """
     try:
         req = urllib.request.Request(
             f"https://atcoder.jp/users/{uid}/history/json",
             headers={'User-Agent': 'Mozilla/5.0'}
         )
         with urllib.request.urlopen(req, timeout=10) as res:
-            return res.status == 200
+            if res.status != 200:
+                return False
+            history = json.loads(res.read().decode('utf-8'))
+            if not history:
+                return True # 履歴が空（黒コーダー）
+            rated_hist = [h for h in history if h.get("IsRated")]
+            if not rated_hist:
+                return True # Rated履歴なし（黒コーダー）
+            latest_rate = rated_hist[-1].get("NewRating", 0)
+            return latest_rate <= 0 # 最新レートが0（黒コーダー）
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            return False
-        return True # 一時エラー時は誤除外を防ぐため生存扱い
+            return True # BAN・退会
+        return False # 一時エラー時は誤除外を防ぐため生存扱い
     except Exception:
-        return True
+        return False
 
 def estimate_initial_state(old_rating, first_perf, new_rating_after_first):
     if old_rating <= 0:
@@ -97,7 +111,6 @@ def estimate_initial_state(old_rating, first_perf, new_rating_after_first):
     return best_state
 
 def get_contest_params(cid, rate_change):
-    """コンテスト種別・rate_changeからデフォルトAPERFとキャップを判定"""
     cid_low = cid.lower()
     if cid_low.startswith("agc") or rate_change == "All":
         return 2000.0, 9999
@@ -105,9 +118,6 @@ def get_contest_params(cid, rate_change):
         if "2799" in str(rate_change) or "2800" in str(rate_change):
             return 1600.0, 3200
         return 1400.0, 2800
-    # ABCおよびその他のRatedコンテスト
-    if "1999" in str(rate_change):
-        return 1200.0, 2400
     return 1200.0, 2400
 
 def main():
@@ -121,7 +131,6 @@ def main():
     start_epoch = abc430["start_epoch_second"] if abc430 else 1760000000
     now_epoch = int(time.time())
 
-    # Heuristic(AHC等)を除外し、ABC430開始時刻〜現在までに終了した全コンテストを候補にする
     candidate_contests = [
         c for c in contests
         if start_epoch <= c["start_epoch_second"] <= now_epoch
@@ -129,13 +138,12 @@ def main():
         and "Heuristic" not in c.get("title", "")
     ]
     candidate_contests.sort(key=lambda x: x["start_epoch_second"])
-    print(f"候補コンテスト数: {len(candidate_contests)}件（ABC/ARC/AGC/企業コン含む）", flush=True)
+    print(f"候補コンテスト数: {len(candidate_contests)}件", flush=True)
 
     results = []
-    for i, c in enumerate(candidate_contests, 1):
+    for c in candidate_contests:
         cid = c["id"]
         rows = download_contest(cid)
-        # 実際にRated参加者が1人以上いるコンテストのみを採用（これでARC/AGCも漏れなく入る）
         rated_rows = [r for r in rows if r.get("IsRated") and r.get("UserScreenName")]
         if rated_rows:
             results.append((c, rated_rows))
@@ -144,45 +152,47 @@ def main():
 
     print(f"Ratedコンテスト確定数: {len(results)}件 [{time.time() - t0:.1f}s]", flush=True)
 
-    # BAN・退会ユーザーの特定（直近のコンテストに出ていない、またはフラグがあるユーザーを優先チェック）
-    # 全ユニークユーザーを抽出
-    all_uids = set()
+    # 1. UserIsDeleted フラグ、および最終参加回の NewRating == 0（黒コーダー）を即除外
+    excluded_uids = set()
+    latest_rate_map = {}
     for _, rows in results:
         for r in rows:
-            all_uids.add(r["UserScreenName"])
+            uid = r["UserScreenName"]
+            if r.get("UserIsDeleted"):
+                excluded_uids.add(uid)
+            latest_rate_map[uid] = r.get("NewRating", r.get("Rating", 0))
 
-    # 最後の3コンテストに出ているユーザーは確実に生存しているのでチェック対象から外して高速化
-    recent_uids = set()
+    for uid, rate in latest_rate_map.items():
+        if rate <= 0:
+            excluded_uids.add(uid)
+
+    # 2. 直近3コンテストでレート > 0 のユーザーは確実に生存しているのでチェック対象から外す
+    recent_alive_uids = set()
     for _, rows in results[-3:]:
         for r in rows:
-            recent_uids.add(r["UserScreenName"])
+            uid = r["UserScreenName"]
+            if r.get("NewRating", r.get("Rating", 0)) > 0 and not r.get("UserIsDeleted"):
+                recent_alive_uids.add(uid)
 
-    # AtCoder Problemsのユーザー情報一覧から生存ユーザーを一括取得（高速＆網羅的）
-    print("BAN・退会ユーザーを判定中...", flush=True)
-    deleted_uids = set()
-    for _, rows in results:
-        for r in rows:
-            if r.get("UserIsDeleted"):
-                deleted_uids.add(r["UserScreenName"])
-
-    # 追加で、上位パフォーマンスを出したのに直近活動が消えている疑わしいユーザーを個別に生存確認
+    # 3. 疑わしいアカウント（直近不参加 かつ 異常な高パフォ or 初参加高パフォ等）をAPIで黒コーダー/BAN判定
     suspect_uids = set()
     for _, rows in results:
         for r in rows:
             uid = r["UserScreenName"]
-            if uid not in recent_uids and uid not in deleted_uids:
-                # 異常な高パフォーマンス(Rate+800以上など)を出したアカウントを優先チェック
-                if r.get("Performance", 0) - r.get("OldRating", 0) >= 600:
+            if uid not in recent_alive_uids and uid not in excluded_uids:
+                perf = r.get("Performance", 0)
+                old_r = r.get("OldRating", 0)
+                if (perf - old_r >= 500) or (old_r == 0 and perf >= 1200):
                     suspect_uids.add(uid)
 
-    print(f"疑わしいアカウント {len(suspect_uids)}件 の生存確認を実行中...", flush=True)
+    print(f"黒コーダー・BAN判定チェック対象: {len(suspect_uids)}件...", flush=True)
     with ThreadPoolExecutor(max_workers=4) as ex:
-        check_results = list(ex.map(check_user_exists, list(suspect_uids)))
-    for uid, exists in zip(suspect_uids, check_results):
-        if not exists:
-            deleted_uids.add(uid)
+        check_results = list(ex.map(is_black_or_banned, list(suspect_uids)))
+    for uid, is_excluded in zip(suspect_uids, check_results):
+        if is_excluded:
+            excluded_uids.add(uid)
 
-    print(f"除外確定（BAN・退会）ユーザー数: {len(deleted_uids)}人", flush=True)
+    print(f"除外確定（黒コーダー・BAN）ユーザー数: {len(excluded_uids)}人", flush=True)
 
     user_to_idx = {}
     user_init_states = []
@@ -190,10 +200,7 @@ def main():
 
     for c, rows in results:
         cid = c["id"]
-        alive = [
-            r for r in rows
-            if r["UserScreenName"] not in deleted_uids
-        ]
+        alive = [r for r in rows if r["UserScreenName"] not in excluded_uids]
         if not alive:
             continue
         rank_key = "Place" if "Place" in alive[0] else "Rank"
