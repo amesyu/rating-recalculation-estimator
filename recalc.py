@@ -1,3 +1,4 @@
+import bisect
 import hashlib
 import json
 import math
@@ -270,6 +271,80 @@ def check_no_gaps(target_contests, results, skipped):
             "レート更新済みのはずのコンテストの results を取得できませんでした: " + ", ".join(gaps))
 
 
+# 除外する割合がこれを超えたら判定の異常とみなして止める
+MAX_REMOVED_RATIO = 0.10
+
+
+def detect_removed_users(results):
+    """退会・BAN したユーザーを results/json だけから判定する（追加の通信なし）。
+
+    退会・BAN したユーザーも results/json に Rated の行として残るが、各行の AtCoderRank
+    （取得時点のランキング順位）は、ランキングから外れたことで -1 になるか、外れた時点の
+    値のまま止まる。一方、ランキングにいるユーザーは同じ Rating なら同じ AtCoderRank になる。
+    そこで、レートごとに最も多い順位を「正しい順位」とし、それと合わないユーザーを除外する。
+
+    - 同じレートのユーザーが 1 人しかいない場合は、前後のレートの順位の間にあるかで判定する。
+    - ランキングは直近 2 年間 Rated 参加がないユーザーを外すため、対象期間が 2 年を超えたら見直すこと。
+    - 判定結果（ユーザー名）はログにも出力にも出さない。
+    """
+    snap = {}
+    rated_uids = set()
+    mismatched = 0
+    for _, _, rows in results:
+        for r in rows:
+            uid = r.get("UserScreenName")
+            if not uid or "AtCoderRank" not in r or "Rating" not in r:
+                continue
+            key = (r["Rating"], r["AtCoderRank"])
+            if uid in snap and snap[uid] != key:
+                mismatched += 1
+            snap[uid] = key
+            if r.get("IsRated"):
+                rated_uids.add(uid)
+    if mismatched:
+        # 取得の途中でレート更新があった等。順位の比較が成り立たないので止める。
+        raise RuntimeError(f"同じユーザーの Rating / AtCoderRank がコンテスト間で異なります（{mismatched}件）")
+
+    by_rating = defaultdict(lambda: defaultdict(int))
+    for rating, rank in snap.values():
+        if rank > 0:
+            by_rating[rating][rank] += 1
+    canonical = {}
+    for rating, counts in by_rating.items():
+        rank, n = max(counts.items(), key=lambda x: x[1])
+        if n >= 2:
+            canonical[rating] = rank
+    known = sorted(canonical)  # 正しい順位が分かっているレート（昇順）
+
+    def neighbors(rating):
+        i = bisect.bisect_left(known, rating)
+        lower = canonical[known[i - 1]] if i > 0 else None             # 下のレートの順位（大きい）
+        j = bisect.bisect_right(known, rating)
+        higher = canonical[known[j]] if j < len(known) else None       # 上のレートの順位（小さい）
+        return higher, lower
+
+    removed = set()
+    for uid in rated_uids:
+        rating, rank = snap[uid]
+        if rating <= 0:
+            continue  # レート 0 は判定できない
+        if rank == -1:
+            removed.add(uid)
+        elif rating in canonical:
+            if rank != canonical[rating]:
+                removed.add(uid)
+        else:
+            higher, lower = neighbors(rating)
+            if (higher is not None and rank <= higher) or (lower is not None and rank >= lower):
+                removed.add(uid)
+
+    ratio = len(removed) / max(len(rated_uids), 1)
+    print(f"退会・BAN と判定: {len(removed)}人 / Rated 参加者 {len(rated_uids)}人 ({ratio:.1%})", flush=True)
+    if ratio > MAX_REMOVED_RATIO:
+        raise RuntimeError(f"退会・BAN と判定した割合が大きすぎます（{ratio:.1%}）")
+    return removed
+
+
 def main():
     t0 = time.time()
     print("C++コンパイル中...", flush=True)
@@ -312,7 +387,10 @@ def main():
     if skipped:
         print(f"results 未公開のためスキップ: {', '.join(cid for _, cid in skipped)}", flush=True)
 
-    # Rated 参加者を抽出（退会ユーザーは results/json から行ごと消えている）
+    # 退会・BAN したユーザーは results/json に残っているので、判定して全コンテストから除く
+    removed = detect_removed_users(results)
+
+    # Rated 参加者を抽出
     contest_rows = []
     first_seen = {}
     appearances = defaultdict(int)
@@ -320,7 +398,7 @@ def main():
     for cid, rate_change, rows in results:
         alive = [
             r for r in rows
-            if r.get("IsRated") and r.get("UserScreenName") and not r.get("UserIsDeleted")
+            if r.get("IsRated") and r.get("UserScreenName") and r["UserScreenName"] not in removed
         ]
         if not alive:
             continue
